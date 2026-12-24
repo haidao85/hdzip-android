@@ -1,4 +1,4 @@
-# HDZip Android 0.3.0 Beta
+# HDZip Android 0.3.1 Beta
 
 Ứng dụng Android 8 trở lên cho CPU ARM64. HDZip dùng 7-Zip 26.06 C++ và bộ chọn tài liệu của Android. Không yêu cầu quyền Internet hoặc quyền quản lý toàn bộ tệp.
 
@@ -17,6 +17,9 @@
 Với một video MP4 hoặc tệp đã nén, ZIP và 7Z mặc định chọn Store. Mức này chỉ đóng gói. Tự động chọn tối đa 4 luồng hoặc đặt thủ công 1, 2, 4, 6, 8. Một số codec dùng ít luồng hơn mức cho phép. TAR chỉ đóng gói.
 
 ## Duyệt và giải nén
+
+**Giải nén thông minh.** Nếu chỉ có một tệp, ứng dụng lưu thẳng tệp và giữ tên gốc. Trên Android 10 trở lên, mặc định là Tải xuống. Nếu có một thư mục gốc, ứng dụng giữ đúng thư mục đó. Nếu có nhiều mục ở cấp gốc, ứng dụng gom chúng vào thư mục theo tên kho. Bật **Tạo thư mục riêng** để đặt tên và luôn tạo thư mục bọc ngoài. Nơi lưu đã chọn được nhớ trong phiên làm việc và có thể đổi bất cứ lúc nào.
+
 
 Chọn tệp nén rồi chọn **Duyệt nội dung**. Chạm tên thư mục để mở, chạm ô vuông để chọn. **Bỏ chọn** và **Tất cả** áp dụng cho toàn bộ kho. Chọn **Xong** rồi chọn nơi lưu. Để giải nén toàn bộ có thể bỏ qua nút duyệt. RAR chỉ hỗ trợ đọc. Chưa hỗ trợ bộ tệp chia nhiều phần và mở tùy ý tệp nén lồng nhau.
 

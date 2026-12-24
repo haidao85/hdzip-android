@@ -35,6 +35,11 @@ class MainActivity : Activity() {
     private lateinit var cpu:Spinner
     private lateinit var hint:TextView
     private lateinit var source:TextView
+    private lateinit var wrap:CheckBox
+    private lateinit var naming:LinearLayout
+    private lateinit var location:Button
+    private var lastTree:Uri?=null
+    private var lastLabel=""
     private lateinit var name:EditText
     private lateinit var suffix:TextView
     private lateinit var nameTitle:TextView
@@ -128,12 +133,24 @@ class MainActivity : Activity() {
         formatRow.show(packing)
         suffix.show(packing)
         suffix.text="."+opt.format
+        wrap.show(!packing)
+        wrap.isEnabled=!busy
+        nameTitle.show(packing || wrap.isChecked)
+        naming.show(packing || wrap.isChecked)
+        location.show(!packing)
+        location.isEnabled=!busy
+        location.text=when {
+            lastTree!=null -> "Nơi lưu: $lastLabel  ·  Đổi"
+            android.os.Build.VERSION.SDK_INT>=29 -> "Một tệp → Tải xuống  ·  Đổi nơi lưu"
+            else -> "Chọn nơi lưu"
+        }
         nameTitle.text=if(packing) "Tên tệp nén" else "Tên thư mục kết quả"
         password.show(!packing || opt.supportsPassword)
         browse.show(!packing && ready() && !busy)
         browse.text=if(opened==null) "Duyệt nội dung" else "Chọn mục  ·  ${picked.size}/${opened!!.entries.size}"
         hint.text=when {
-            !packing -> "ZIP, 7Z, RAR, TAR, GZ, BZ2, XZ và các gói TAR nén."
+            !packing && wrap.isChecked -> "Tạo thư mục mới theo tên bên dưới."
+            !packing -> "Giữ nguyên tệp hoặc thư mục duy nhất. Nhiều mục sẽ được gom theo tên tệp nén."
             opt.raw -> "Chỉ nén một tệp. Để nén thư mục, chọn TAR.${opt.format.uppercase()}."
             opt.format=="tar" -> "TAR đóng gói nguyên bản, không nén và không đặt mật khẩu."
             store && opt.supportsPassword -> "Tệp đã nén sẵn. Nên dùng Store để tiết kiệm thời gian."
@@ -196,7 +213,7 @@ class MainActivity : Activity() {
         val header=page.put(box())
         header.addView(ImageView(this).apply { setImageResource(R.drawable.icon) },dp(42),dp(42))
         header.put(label("HDZip",26,true),weight=1f)
-        header.addView(label("0.3  BETA",12,true,green))
+        header.addView(label("0.3.1  BETA",12,true,green))
         val tabs=page.put(box(),18)
         unpackButton=tabs.put(button("Giải nén") { if(packing) setMode(false) },weight=1f)
         packButton=tabs.put(button("Nén") { if(!packing) setMode(true) },weight=1f)
@@ -221,8 +238,22 @@ class MainActivity : Activity() {
         level=menu("Mức nén",listOf("Store","Nhanh nhất","Nhanh","Thường","Cao","Tối đa"),1.35f)
         cpu=menu("Luồng",listOf("Tự động","1","2","4","6","8"),1.05f)
         hint=page.put(label("",13,false,muted),10)
+        wrap=page.put(CheckBox(this).apply {
+            text="Tạo thư mục riêng"
+            setTextColor(navy)
+            isSaveEnabled=false
+        },6)
+        location=page.put(button("",white) {
+            if(lastTree==null) tree(4) else {
+                val reset=if(android.os.Build.VERSION.SDK_INT>=29) "Tự động (một tệp vào Tải xuống)" else "Hỏi khi lưu"
+                AlertDialog.Builder(this).setTitle("Nơi lưu khi giải nén")
+                    .setItems(arrayOf("Chọn thư mục khác",reset)) { _,index ->
+                        if(index==0) tree(4) else { lastTree=null; render() }
+                    }.show()
+            }
+        },6)
         nameTitle=page.put(label("",14,true),14)
-        val naming=page.put(box(),6)
+        naming=page.put(box(),6)
         name=naming.put(field("Tên kết quả"),weight=1f)
         suffix=label("",16,true,green)
         naming.addView(suffix)
@@ -243,6 +274,7 @@ class MainActivity : Activity() {
             override fun onItemSelected(p:AdapterView<*>?,v:View?,pos:Int,id:Long) { suggest() }
             override fun onNothingSelected(p:AdapterView<*>?) {}
         }
+        wrap.setOnCheckedChangeListener { _,_-> render() }
         setMode(false)
     }
     private fun tree(code:Int)=startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),code)
@@ -258,7 +290,7 @@ class MainActivity : Activity() {
         }
         if(packing && !opt.supportsPassword) password.text.clear()
         val base=baseName()
-        if(runCatching { ZipCore.safeName(base); ZipCore.safeName(base+if(packing) "."+fmt() else "") }.isFailure) {
+        if((packing || wrap.isChecked) && runCatching { ZipCore.safeName(base); ZipCore.safeName(base+if(packing) "."+fmt() else "") }.isFailure) {
             name.error="Kiểm tra tên, độ dài và dấu phân cách"
             return
         }
@@ -271,7 +303,16 @@ class MainActivity : Activity() {
     override fun onActivityResult(code:Int,result:Int,data:Intent?) {
         super.onActivityResult(code,result,data)
         if(busy || result!=RESULT_OK || data==null) return
-        if(code==3) { data.data?.let { checkName(it) }; return }
+        if(code==3 || code==4) {
+            val tree=data.data ?: return
+            if(!packing) {
+                lastTree=tree
+                lastLabel=runCatching { storage.info(Storage.folderUri(tree)).path }.getOrDefault("Đã chọn")
+                render()
+            }
+            if(code==3) checkName(tree)
+            return
+        }
         if(code !in 1..2) return
         val clip=data.clipData
         val list=if(clip!=null) List(clip.itemCount) { clip.getItemAt(it).uri }.filterNotNull().distinct()
@@ -306,14 +347,26 @@ class MainActivity : Activity() {
             callback
         }
     }
+    private fun layoutPlan()=ExtractionPlan.forSelection(picked,
+        if(wrap.isChecked) baseName() else Options.stem(observedName),wrap.isChecked)
+
+    private fun saveOrChoose() {
+        if(packing) return tree(3)
+        val plan=runCatching { layoutPlan() }.getOrElse {
+            status.text=it.message ?: "Không thể xác định tên kết quả"
+            return
+        }
+        if(lastTree!=null || plan.direct && android.os.Build.VERSION.SDK_INT>=29) execute(lastTree)
+        else tree(3)
+    }
     private fun confirmSize() {
         val archive=opened?.archive
         val bytes=ZipCore.total(picked)
         if(archive!=null && (bytes==null || bytes>512L*1024*1024 && bytes>archive.length()*100.0)) {
             AlertDialog.Builder(this).setTitle("Kiểm tra dung lượng giải nén")
                 .setMessage("Tệp nguồn ${sizeText(archive.length())}. Kết quả dự kiến ${sizeText(bytes)}. Chỉ tiếp tục nếu bạn tin cậy tệp này.")
-                .setPositiveButton("Tiếp tục") { _,_-> tree(3) }.setNegativeButton("Hủy",null).show()
-        } else tree(3)
+                .setPositiveButton("Tiếp tục") { _,_-> saveOrChoose() }.setNegativeButton("Hủy",null).show()
+        } else saveOrChoose()
     }
     private fun checkName(dest:Uri) {
         if(!packing) { execute(dest); return }
@@ -341,7 +394,7 @@ class MainActivity : Activity() {
             next
         }
     }
-    private fun execute(dest:Uri,overwrite:Uri?=null) {
+    private fun execute(dest:Uri?,overwrite:Uri?=null) {
         val src=files
         val srcDir=folder
         val base=baseName()
@@ -349,9 +402,10 @@ class MainActivity : Activity() {
         val view=opened
         val opt=options()
         val compress=packing
+        val plan=if(compress) null else layoutPlan()
         task { pass ->
-            val result=if(compress) storage.pack(src,srcDir,dest,base,opt,pass,overwrite)
-                else storage.extract(requireNotNull(view),selected,dest,base,pass)
+            val result=if(compress) storage.pack(src,srcDir,requireNotNull(dest),base,opt,pass,overwrite)
+                else storage.extract(requireNotNull(view),selected,dest,requireNotNull(plan),pass)
             val callback:()->Unit={
                 status.text="Đã lưu $result"
                 password.text.clear()

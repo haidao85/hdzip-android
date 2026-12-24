@@ -261,3 +261,26 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
         } finally { list.delete() }
     }
 }
+
+// Only remap output names. 7-Zip must still receive the original member paths.
+data class ExtractionPlan(val name:String, val direct:Boolean, val stripRoot:Boolean) {
+    fun relative(entry:Member):String {
+        val path=ZipCore.safePath(entry.path)
+        return if(stripRoot) path.substringAfter('/',"") else path
+    }
+    companion object {
+        fun forSelection(entries:List<Member>,base:String,wrap:Boolean):ExtractionPlan {
+            require(entries.isNotEmpty()) { "Chưa chọn mục nào" }
+            if(!wrap) {
+                val first=entries.first()
+                val path=ZipCore.safePath(first.path)
+                if(entries.size==1 && !first.folder)
+                    return ExtractionPlan(path.substringAfterLast('/'),true,false)
+                val top=path.substringBefore('/')
+                if(entries.all { it.path.startsWith("$top/") || it.folder && it.path==top })
+                    return ExtractionPlan(top,false,true)
+            }
+            return ExtractionPlan(ZipCore.safeName(base),false,false)
+        }
+    }
+}

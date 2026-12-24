@@ -132,4 +132,44 @@ class ZipTest {
         assertTrue(Options.store("test.MP4"))
         assertEquals("abc",Options.stem("abc.tar.gz"))
     }
+    @Test fun smartVideoRoundTrip() {
+        val folder=tmp.newFolder()
+        val video=File(folder,"phim thử.mp4")
+        video.writeBytes(payload)
+        val archive=File(tmp.root,"HDZip-4fabc47c.zip")
+        engine.pack(folder,archive,"zip",charArrayOf())
+        val entries=engine.list(archive,charArrayOf(),tmp.root)
+        val plan=ExtractionPlan.forSelection(entries,"HDZip-4fabc47c",false)
+        assertTrue(plan.direct)
+        assertEquals(video.name,plan.name)
+        val out=ByteArrayOutputStream()
+        engine.read(archive,entries.single(),out,charArrayOf(),tmp.root)
+        assertArrayEquals(payload,out.toByteArray())
+    }
+    @Test fun keepOneRootOnlyOnce() {
+        val root=Member("Album",0,true)
+        val file=Member("Album/sub/ảnh.jpg",77)
+        val plan=ExtractionPlan.forSelection(listOf(root,file),"zip",false)
+        assertEquals("Album",plan.name)
+        assertEquals("",plan.relative(root))
+        assertEquals("sub/ảnh.jpg",plan.relative(file))
+        assertEquals(plan,ExtractionPlan.forSelection(listOf(file,Member("Album/a",1)),"zip",false))
+        assertEquals(plan,ExtractionPlan.forSelection(listOf(root),"zip",false))
+    }
+    @Test fun mixedRootsAndForcedFolder() {
+        val a=Member("a/b.txt",2)
+        val b=Member("aa/b.txt",3)
+        val mixed=ExtractionPlan.forSelection(listOf(a,b),"Báo cáo",false)
+        assertEquals("Báo cáo",mixed.name)
+        assertEquals("a/b.txt",mixed.relative(a))
+        assertFalse(mixed.direct)
+        assertEquals("b.txt",ExtractionPlan.forSelection(listOf(a),"zip",false).name)
+        val forced=ExtractionPlan.forSelection(listOf(a),"Test",true)
+        assertFalse(forced.direct)
+        assertEquals("Test",forced.name)
+        assertEquals("a/b.txt",forced.relative(a))
+        assertThrows(IllegalArgumentException::class.java) {
+            ExtractionPlan.forSelection(listOf(Member("../a",0)),"zip",false)
+        }
+    }
 }

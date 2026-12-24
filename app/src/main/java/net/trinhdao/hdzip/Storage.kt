@@ -297,10 +297,51 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
         } catch(e:Exception) { remove(dir); throw e }
     }
 
-    fun extract(view:Opened,entries:List<Member>,tree:Uri,base:String,pass:CharArray):String {
-        require(entries.isNotEmpty()) { "Chưa chọn mục nào" }
-        val parent=folderUri(tree)
-        val name=unique(parent,ZipCore.safeName(base),"")
+    // Publish a single document without requesting access to the Downloads tree.
+    @android.annotation.TargetApi(29)
+    private fun download(name:String,mime:String,write:(Uri)->Unit):String {
+        val values=android.content.ContentValues().apply {
+            put("_display_name",name)
+            put("mime_type",mime)
+            put("relative_path",android.os.Environment.DIRECTORY_DOWNLOADS+"/")
+            put("is_pending",1)
+        }
+        val uri=resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values)
+            ?: error("Không lưu được vào Tải xuống. Hãy chọn nơi lưu khác.")
+        try {
+            write(uri)
+            engine.check()
+            values.clear()
+            values.put("is_pending",0)
+            check(resolver.update(uri,values,null,null)==1) { "Không thể hoàn tất tệp trong Tải xuống" }
+        } catch(e:Exception) {
+            runCatching { resolver.delete(uri,null,null) }
+            throw e
+        }
+        return "Tải xuống/"+runCatching { info(uri).path }.getOrDefault(name)
+    }
+
+    fun extract(view:Opened,entries:List<Member>,tree:Uri?,plan:ExtractionPlan,pass:CharArray):String {
+        val parent=tree?.let { folderUri(it) }
+        if(plan.direct) {
+            val entry=entries.single()
+            val dot=plan.name.lastIndexOf('.')
+            val ext=if(dot>0) plan.name.substring(dot) else ""
+            val mime=android.webkit.MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(ext.drop(1).lowercase()) ?: "application/octet-stream"
+            stage("Giải nén trực tiếp",entry.size)
+            engine.watch={}
+            engine.onRead={ progress(it) }
+            val write:(Uri)->Unit={ uri ->
+                output(uri,entry.size).use { engine.read(view.archive,entry,it,pass,view.root) }
+            }
+            if(parent==null && android.os.Build.VERSION.SDK_INT>=29)
+                return download(plan.name,mime,write)
+            requireNotNull(parent)
+            return publish(parent,mime,unique(parent,plan.name.removeSuffix(ext),ext),write)
+        }
+        requireNotNull(parent)
+        val name=unique(parent,plan.name,"")
         val files=entries.filterNot { it.folder }
         val total=ZipCore.total(entries)
         val work=temp()
@@ -322,7 +363,9 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
                 var done=0L
                 for(entry in entries) {
                     engine.check()
-                    val parts=ZipCore.safePath(entry.path).split('/')
+                    val relative=plan.relative(entry)
+                    if(relative.isEmpty() && entry.folder) continue
+                    val parts=relative.split('/')
                     var at=root
                     var key=""
                     for(part in if(entry.folder) parts else parts.dropLast(1)) {
