@@ -389,7 +389,7 @@ class MainActivity : Activity() {
         if(picking) {
             tool("☑","Chọn tất cả") { selection.addAll(shown);controls() }
             if(localMode && !inside) toolbar.addView(ImageView(this).apply {
-                setImageResource(android.R.drawable.ic_menu_delete);setColorFilter(white)
+                setImageResource(R.drawable.ic_delete)
                 contentDescription="Xóa mục đã chọn";setPadding(dp(10),dp(10),dp(10),dp(10))
                 setOnClickListener { confirmDelete(selectedFiles(selection.toList())) }
             },dp(46),dp(48))
@@ -450,8 +450,8 @@ class MainActivity : Activity() {
             items.add("Nén thư mục" to { chooseFolder(5) })
             if(current!=null) items.add("Làm mới" to { loadDisk(stack.toList()) })
         }
-        items.add("HDZip 0.5.0" to {
-            AlertDialog.Builder(this).setTitle("HDZip 0.5.0 · ARM64")
+        items.add("HDZip 0.5.1" to {
+            AlertDialog.Builder(this).setTitle("HDZip 0.5.1 · ARM64")
                 .setMessage("7-Zip 26.06 · Igor Pavlov\nNhấn giữ để mở tác vụ. Chạm ô bên phải để chọn nhiều mục.\nGiữ ứng dụng mở trong khi xử lý.")
                 .setPositiveButton("Đóng",null).show()
         })

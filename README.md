@@ -1,4 +1,4 @@
-# HDZip Android 0.5.0 Beta
+# HDZip Android 0.5.1 Beta
 
 Trình duyệt tệp và kho nén cho Android 8 trở lên, CPU ARM64. HDZip dùng 7-Zip 26.06 C++. Không yêu cầu quyền Internet.
 
