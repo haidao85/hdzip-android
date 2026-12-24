@@ -236,6 +236,10 @@ class MainActivity : Activity() {
             override fun afterTextChanged(s:Editable?) { refresh() }
         })
         refresh()
+        if(intent.action in listOf(Intent.ACTION_VIEW,Intent.ACTION_SEND,Intent.ACTION_SEND_MULTIPLE)) {
+            receiveFiles()
+            return
+        }
         if(allAccess()) {
             val last=prefs.getString("lastDir",null)?.let { File(it) }
             navigate(last?.takeIf { it.isDirectory && it.canRead() && runCatching { storage.local.checked(it,true) }.isSuccess } ?: rootDir)
@@ -244,6 +248,182 @@ class MainActivity : Activity() {
             if(contentResolver.persistedUriPermissions.any { it.uri==tree && it.isReadPermission }) mount(tree)
         }
     }
+    @Suppress("DEPRECATION")
+    private fun receiveFiles() {
+        val incoming=intent
+        val view=incoming.action==Intent.ACTION_VIEW
+        val quick=incoming.component?.className=="$packageName.QuickExtract"
+        val uris=runCatching {
+            val items=linkedSetOf<Uri>()
+            if(view) items.add(requireNotNull(incoming.data))
+            else {
+                if(incoming.action==Intent.ACTION_SEND_MULTIPLE)
+                    incoming.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { items.addAll(it) }
+                else incoming.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { items.add(it) }
+                if(items.isEmpty()) incoming.clipData?.let { clip ->
+                    for(i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let { items.add(it) }
+                }
+            }
+            require(items.isNotEmpty() && items.size<=ZipCore.MAX_ITEMS)
+            for(uri in items) {
+                require(uri.scheme=="content" && !uri.authority.isNullOrBlank() &&
+                    uri.authority?.substringAfterLast('@')!="$packageName.files")
+                require(checkUriPermission(uri,android.os.Process.myPid(),android.os.Process.myUid(),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION)==android.content.pm.PackageManager.PERMISSION_GRANTED)
+            }
+            items.toList()
+        }.getOrElse { toast("Hãy chia sẻ tệp kèm quyền đọc hoặc mở tệp trong HDZip.");finish();return }
+        // A new standard activity handles each incoming request. Never trust a supplied output path.
+        setIntent(Intent(Intent.ACTION_MAIN))
+        job("Đọc tệp được gửi",{ uris.map { storage.info(it) } }) { docs ->
+            if(view) openArchive(docs.single(),quick) else pack(docs)
+        }
+    }
+
+    private fun about() {
+        val panel=form()
+        val row=box()
+        row.addView(ImageView(this).apply { setImageResource(applicationInfo.icon) },dp(54),dp(54))
+        val details=box(true).apply { setPadding(dp(14),0,0,0) }
+        details.addView(text("HDZip ${BuildConfig.VERSION_NAME} Beta",18,ink,true))
+        details.addView(text("Build ${BuildConfig.VERSION_CODE} · ARM64",14,muted))
+        row.fill(details);panel.addView(row,-1,dp(74))
+        panel.addView(text("© 2026 Đảo Trịnh",16,ink,true).apply { gravity=Gravity.CENTER_VERTICAL },-1,dp(40))
+        val email="haidao.trinh@gmail.com"
+        panel.addView(action(email) {
+            runCatching { startActivity(Intent(Intent.ACTION_SENDTO,Uri.parse("mailto:$email"))) }
+                .onFailure { toast("Chưa có ứng dụng email") }
+        }.apply { gravity=Gravity.START or Gravity.CENTER_VERTICAL;setPadding(0,0,0,0) },-1,-2)
+        panel.addView(text("7-Zip 26.06 · © Igor Pavlov",14,muted),-1,-2)
+        panel.addView(action("Giấy phép thành phần") {
+            val files=arrayOf("THIRD_PARTY_NOTICES.txt","License.txt","copying.txt","unRarLicense.txt")
+            AlertDialog.Builder(this).setTitle("Giấy phép").setItems(files) { _,i ->
+                val content=runCatching { assets.open(files[i]).bufferedReader().use { it.readText() } }
+                    .getOrDefault("Không đọc được tệp giấy phép.")
+                AlertDialog.Builder(this).setTitle(files[i]).setMessage(content).setPositiveButton("Đóng",null).show()
+            }.show()
+        }.apply { gravity=Gravity.START or Gravity.CENTER_VERTICAL;setPadding(0,0,0,0) },-1,-2)
+        AlertDialog.Builder(this).setTitle("Giới thiệu HDZip")
+            .setView(ScrollView(this).apply { addView(panel) })
+            .setPositiveButton("Đóng",null).show()
+    }
+
+    private fun publicUri(doc:InputDoc):Uri = if(doc.uri.scheme=="file")
+        androidx.core.content.FileProvider.getUriForFile(this,"$packageName.files",storage.file(doc.uri))
+        else doc.uri
+
+    private fun share(doc:InputDoc) {
+        runCatching {
+            val uri=publicUri(doc)
+            val send=Intent(Intent.ACTION_SEND).apply {
+                type=when(doc.path.substringAfterLast('.').lowercase()) {
+                    "zip" -> "application/zip"
+                    "7z" -> "application/x-7z-compressed"
+                    "tar" -> "application/x-tar"
+                    "gz" -> "application/gzip"
+                    "bz2" -> "application/x-bzip2"
+                    "xz" -> "application/x-xz"
+                    else -> contentResolver.getType(uri) ?: "application/octet-stream"
+                }
+                putExtra(Intent.EXTRA_STREAM,uri)
+                clipData=ClipData.newRawUri(doc.path,uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send,"Chia sẻ tệp nén"))
+        }.onFailure { toast("Không thể chia sẻ tệp này") }
+    }
+
+    private fun showFolder(folder:Uri) {
+        if(folder.scheme=="file") navigate(storage.file(folder))
+        else {
+            val entry=folder to android.provider.DocumentsContract.getDocumentId(folder)
+                .substringAfterLast('/').substringAfterLast(':').ifBlank { "Kết quả" }
+            val i=stack.indexOfLast { it.first==folder }
+            loadDisk(when {
+                i>=0 -> stack.take(i+1)
+                else -> listOf(entry)
+            })
+        }
+    }
+
+    private fun completed(saved:Saved,unpacked:Boolean=false,source:SourceStamp?=null) {
+        val titleText=if(unpacked) "Đã giải nén ${saved.files.size} tệp" else "Đã tạo tệp nén"
+        val sourceName=archiveName
+        release()
+        reset()
+        val panel=form()
+        if(unpacked) panel.addView(text(sourceName,15,ink,true).apply {
+            ellipsize=TextUtils.TruncateAt.MIDDLE
+        },-1,dp(34))
+        val location=if(saved.folder?.scheme=="file") saved.folder.path else saved.label
+        panel.addView(text(location ?: saved.label,13,muted).apply {
+            setSingleLine(false);maxLines=2;setPadding(0,0,0,dp(8))
+        },-1,-2)
+        if(!unpacked && saved.label!=saved.files.single().path)
+            panel.addView(text(saved.label,14,muted).apply { setSingleLine(false) })
+        val popup=AlertDialog.Builder(this).setTitle(titleText)
+            .setView(ScrollView(this).apply { addView(panel) })
+            .setPositiveButton("Xong",null).create()
+        if(saved.files.isNotEmpty()) {
+            val results=ListView(this).apply {
+                adapter=object:BaseAdapter() {
+                    override fun getCount()=saved.files.size
+                    override fun getItem(position:Int)=saved.files[position]
+                    override fun getItemId(position:Int)=position.toLong()
+                    override fun getView(position:Int,old:View?,parent:ViewGroup):View {
+                        val doc=getItem(position)
+                        val line=box()
+                        val glyph=Glyph()
+                        glyph.row=Row(doc.path,false,doc.bytes,doc=doc)
+                        line.addView(glyph,dp(36),dp(36))
+                        val detail=box(true).apply { setPadding(dp(12),0,0,0) }
+                        detail.addView(text(doc.path,15,ink,true).apply { ellipsize=TextUtils.TruncateAt.MIDDLE },-1,-2)
+                        detail.addView(text(size(doc.bytes).ifEmpty { "Mở tệp" },13,muted),-1,-2)
+                        line.fill(detail);line.minimumHeight=dp(62)
+                        return line
+                    }
+                }
+                setOnItemClickListener { _,_,i,_ ->
+                    val doc=saved.files[i]
+                    val row=Row(doc.path.substringAfterLast('/'),false,doc.bytes,doc=doc)
+                    if(row.archive) popup.dismiss()
+                    open(row)
+                }
+                setOnTouchListener { v,e ->
+                    if(e.actionMasked==MotionEvent.ACTION_DOWN && saved.files.size>4)
+                        v.parent.requestDisallowInterceptTouchEvent(true)
+                    false
+                }
+            }
+            panel.addView(results,-1,dp(64*minOf(saved.files.size,4)))
+        }
+        if(!unpacked) panel.addView(action("Chia sẻ tệp nén") { share(saved.files.single()) },-1,-2)
+        panel.addView(action("Mở thư mục kết quả") {
+            popup.dismiss()
+            if(saved.folder!=null) showFolder(saved.folder)
+            else runCatching { startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)) }
+                .onFailure { toast("Tệp đã lưu trong Tải xuống") }
+        },-1,-2)
+        val remove=CheckBox(this).apply {
+            text="Xóa tệp nén gốc";isChecked=false;setTextColor(ink);isSaveEnabled=false
+        }
+        if(unpacked && source!=null) panel.addView(remove,-1,dp(48))
+        if(unpacked && source==null) panel.addView(text("Đã giữ tệp nén gốc",13,muted))
+        popup.setOnCancelListener { reload() }
+        popup.show()
+        popup.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if(remove.isChecked && source!=null) {
+                AlertDialog.Builder(this).setTitle("Xóa vĩnh viễn tệp nén gốc?")
+                    .setMessage(source.file.path).setNegativeButton("Hủy",null)
+                    .setPositiveButton("Xóa") { _,_->
+                        popup.dismiss()
+                        job("Xóa tệp nén gốc",{ source.removeOriginal(storage.local) },
+                            { toast(it.message ?: "Không xóa được tệp gốc");reload() }) { reload() }
+                    }.show()
+            } else { popup.dismiss();reload() }
+        }
+    }
+
     private fun sortMenu(v:View) {
         menu(v,listOf("Tên A → Z","Mới nhất","Dung lượng lớn nhất").mapIndexed { i,s ->
             s to { sorting=i; prefs.edit().putInt("order",i).apply();refresh() }
@@ -450,11 +630,7 @@ class MainActivity : Activity() {
             items.add("Nén thư mục" to { chooseFolder(5) })
             if(current!=null) items.add("Làm mới" to { loadDisk(stack.toList()) })
         }
-        items.add("HDZip 0.5.1" to {
-            AlertDialog.Builder(this).setTitle("HDZip 0.5.1 · ARM64")
-                .setMessage("7-Zip 26.06 · Igor Pavlov\nNhấn giữ để mở tác vụ. Chạm ô bên phải để chọn nhiều mục.\nGiữ ứng dụng mở trong khi xử lý.")
-                .setPositiveButton("Đóng",null).show()
-        })
+        items.add("Giới thiệu HDZip" to { about() })
         menu(v,items)
     }
     private fun locations(anchor:View) {
@@ -570,7 +746,7 @@ class MainActivity : Activity() {
         val level=if(docs.all { !it.folder && Options.store(it.path) }) 0 else 3
         job("Nén $name.$format",{
             storage.pack(docs,dest,name,Options(format,level),charArrayOf())
-        }) { toast("Đã lưu $it");reload() }
+        }) { completed(it) }
     }
     private fun actions(rows:List<Row>) {
         if(rows.isEmpty() || busy) return
@@ -661,9 +837,9 @@ class MainActivity : Activity() {
             r.dir -> loadDisk(stack+(d.uri to r.name))
             r.archive -> openArchive(d)
             else -> runCatching {
-                val uri=if(d.uri.scheme=="file") androidx.core.content.FileProvider.getUriForFile(this,"$packageName.files",storage.file(d.uri)) else d.uri
-                startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,contentResolver.getType(uri)
-                    ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(r.name.substringAfterLast('.').lowercase()) ?: "*/*")
+                val uri=publicUri(d)
+                startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,MimeTypeMap.getSingleton().getMimeTypeFromExtension(r.name.substringAfterLast('.').lowercase())
+                    ?: contentResolver.getType(uri) ?: "*/*")
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
             }.onFailure { toast("Không có ứng dụng mở tệp này") }
         }
@@ -765,16 +941,19 @@ class MainActivity : Activity() {
         d.getButton(-1).setOnClickListener { if(go()) d.dismiss() }
     }
     private fun target(form:LinearLayout,download:Boolean=false):()->Uri? {
-        var dest=current
+        var dest=current ?: if(allAccess()) File(rootDir,Environment.DIRECTORY_DOWNLOADS)
+            .takeIf { it.isDirectory }?.let { Uri.fromFile(it) } else null
         val b=action(if(dest==null) (if(download) "Tải xuống  ·  Đổi" else "Chọn nơi lưu…")
-            else "Lưu tại ${stack.last().second}  ·  Đổi") {}
+            else "Lưu tại ${stack.lastOrNull()?.second ?: "Download"}  ·  Đổi") {}
         b.gravity=Gravity.START or Gravity.CENTER_VERTICAL
         b.setOnClickListener {
             pending={ uri ->
                 dest=uri
                 b.text="Lưu tại "+runCatching { storage.info(uri).path }.getOrDefault("thư mục đã chọn")+"  ·  Đổi"
             }
-            if(localMode) destination(storage.file(current!!)) else chooseFolder(2)
+            if(allAccess() && (localMode || current==null)) {
+                destination(dest?.takeIf { it.scheme=="file" }?.let { storage.file(it) } ?: rootDir)
+            } else chooseFolder(2)
         }
         form.addView(b,-1,-2)
         return { dest }
@@ -846,7 +1025,7 @@ class MainActivity : Activity() {
             fun save(dest:Uri,old:Uri?=null) {
                 job("Đang nén",{
                     try { storage.pack(docs,dest,base,opt,key,old) } finally { key.fill(' ') }
-                }) { toast("Đã lưu $it");reload() }
+                }) { completed(it) }
             }
             fun check(dest:Uri) {
                 job("Kiểm tra nơi lưu",{ storage.conflict(dest,"$base.$f") }) { existing ->
@@ -900,14 +1079,14 @@ class MainActivity : Activity() {
         wrap.setOnCheckedChangeListener { _,on->name.visibility=if(on) View.VISIBLE else View.GONE }
         val pass=password(form)
         if(secret.isNotEmpty()) pass.hint="Dùng mật khẩu đã nhập"
-        dialog("Giải nén",form,"Giải nén") {
+        dialog("Giải nén · $archiveName",form,"Giải nén") {
             val plan=runCatching { ExtractionPlan.forSelection(entries,name.text.toString().trim(),wrap.isChecked) }
                 .getOrElse { name.error="Tên không hợp lệ";return@dialog false }
             val key=if(pass.length()>0) pass.text.toString().toCharArray() else secret.copyOf()
             fun save(dest:Uri?) {
                 job("Đang giải nén",{
                     try { storage.extract(view,entries,dest,plan,key) } finally { key.fill(' ') }
-                }) { toast("Đã lưu $it");reload() }
+                }) { completed(it,true,if(entries==view.entries) view.original else null) }
             }
             val dest=where()
             if(dest!=null || single && plan.direct) save(dest) else { pending={save(it)};chooseFolder(2) }

@@ -11,6 +11,57 @@
     <action android:name="android.intent.action.MAIN"/>
     <category android:name="android.intent.category.LAUNCHER"/>
    </intent-filter>
+   <intent-filter>
+    <action android:name="android.intent.action.VIEW"/>
+    <category android:name="android.intent.category.DEFAULT"/>
+    <category android:name="android.intent.category.BROWSABLE"/>
+    <data android:scheme="content"/>
+    <data android:mimeType="application/zip"/>
+    <data android:mimeType="application/x-zip"/>
+    <data android:mimeType="application/x-zip-compressed"/>
+    <data android:mimeType="application/x-7z-compressed"/>
+    <data android:mimeType="application/vnd.rar"/>
+    <data android:mimeType="application/x-rar"/>
+    <data android:mimeType="application/x-rar-compressed"/>
+    <data android:mimeType="application/x-tar"/>
+    <data android:mimeType="application/x-compressed-tar"/>
+    <data android:mimeType="application/gzip"/>
+    <data android:mimeType="application/x-gzip"/>
+    <data android:mimeType="application/x-bzip2"/>
+    <data android:mimeType="application/x-xz"/>
+    <data android:mimeType="application/zstd"/>
+    <data android:mimeType="application/x-iso9660-image"/>
+   </intent-filter>
+   <intent-filter android:label="Nén bằng HDZip">
+    <action android:name="android.intent.action.SEND"/>
+    <action android:name="android.intent.action.SEND_MULTIPLE"/>
+    <category android:name="android.intent.category.DEFAULT"/>
+    <data android:mimeType="*/*"/>
+   </intent-filter>
   </activity>
+  <activity-alias android:name=".QuickExtract" android:targetActivity=".MainActivity"
+      android:label="Giải nén nhanh · HDZip" android:exported="true">
+   <intent-filter>
+    <action android:name="android.intent.action.VIEW"/>
+    <category android:name="android.intent.category.DEFAULT"/>
+    <category android:name="android.intent.category.BROWSABLE"/>
+    <data android:scheme="content"/>
+    <data android:mimeType="application/zip"/>
+    <data android:mimeType="application/x-zip"/>
+    <data android:mimeType="application/x-zip-compressed"/>
+    <data android:mimeType="application/x-7z-compressed"/>
+    <data android:mimeType="application/vnd.rar"/>
+    <data android:mimeType="application/x-rar"/>
+    <data android:mimeType="application/x-rar-compressed"/>
+    <data android:mimeType="application/x-tar"/>
+    <data android:mimeType="application/x-compressed-tar"/>
+    <data android:mimeType="application/gzip"/>
+    <data android:mimeType="application/x-gzip"/>
+    <data android:mimeType="application/x-bzip2"/>
+    <data android:mimeType="application/x-xz"/>
+    <data android:mimeType="application/zstd"/>
+    <data android:mimeType="application/x-iso9660-image"/>
+   </intent-filter>
+  </activity-alias>
  </application>
 </manifest>

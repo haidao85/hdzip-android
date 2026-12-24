@@ -10,8 +10,17 @@ android {
         applicationId 'net.trinhdao.hdzip'
         minSdk 26
         targetSdk 35
-        versionCode 7
-        versionName '0.5.1'
+        versionCode 8
+        versionName '0.6.0'
+    }
+    buildFeatures { buildConfig true }
+    buildTypes {
+        beta {
+            initWith release
+            debuggable false
+            signingConfig signingConfigs.debug
+            matchingFallbacks = ['release']
+        }
     }
     packaging { jniLibs { useLegacyPackaging = true; keepDebugSymbols += ["**/lib7zz.so"] } }
     compileOptions {

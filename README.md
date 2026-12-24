@@ -1,6 +1,13 @@
-# HDZip Android 0.5.1 Beta
+# HDZip Android 0.6.0 Beta
 
 Trình duyệt tệp và kho nén cho Android 8 trở lên, CPU ARM64. HDZip dùng 7-Zip 26.06 C++. Không yêu cầu quyền Internet.
+
+## Mới trong 0.6.0 Beta
+
+- Từ **Mở bằng**, chọn **HDZip** để duyệt hoặc **Giải nén nhanh · HDZip** để tới bước xác nhận nơi lưu. Các lựa chọn phụ thuộc vào loại tệp mà ứng dụng gửi khai báo và quyền đọc đi kèm. Nếu Android hỏi, có thể chọn **Luôn luôn**. Khi nhận tệp ngoài, HDZip ưu tiên Download nếu có quyền quản lý tệp.
+- Chọn một hoặc nhiều tệp trong ứng dụng khác rồi **Chia sẻ → Nén bằng HDZip**. Chia sẻ văn bản thuần không tạo tệp.
+- Chạm từng kết quả để mở, mở thư mục hoặc chia sẻ kho vừa nén. Chỉ chọn xóa khi giải nén toàn bộ từ tệp cục bộ xác định được. Tùy chọn mặc định tắt, yêu cầu xác nhận khi nhấn **Xong**. Tệp từ ứng dụng khác, tệp chỉ đọc qua bộ chọn Android và kho chỉ giải nén một phần đều được giữ lại.
+- **⋮ → Giới thiệu HDZip** hiển thị tác giả, email, phiên bản, số build và giấy phép.
 
 ## Sử dụng
 
@@ -26,7 +33,7 @@ Với một video MP4 hoặc tệp đã nén, ZIP và 7Z mặc định chọn St
 - Khi nén một tệp không mật khẩu với ZIP, 7Z, GZ, BZ2 hoặc XZ, dữ liệu được đọc theo luồng. ZIP Store và 7Z cần tệp kết quả tạm để ghi có định vị. Nhiều tệp, thư mục, mật khẩu hoặc TAR cần sao chép nguồn. TAR nén cần thêm tệp TAR trung gian.
 - Duyệt chỉ đọc danh mục khi có thể. HDZip giữ bản sao kho trong bộ nhớ đệm nếu không đọc được tệp trực tiếp. Các gói TAR nén phải mở lớp TAR. Khi giải nén, ưu tiên ghi thẳng từng tệp. Với hơn 8 tệp, có thể dùng thư mục tạm để tránh giải mã nhiều lần.
 - Chỉ dùng với nguồn tin cậy. Kiểm tra dung lượng trống chỉ khả dụng khi nhà cung cấp cho phép. Việc ngắt ứng dụng hoặc tháo ổ bất ngờ có thể để lại tệp dở dang.
-- Bản debug có thể dùng khóa khác giữa các lần build. Nếu có xung đột chữ ký, sao lưu dữ liệu cần thiết trước khi gỡ bản cũ.
+- Bản Beta tắt gỡ lỗi và dùng khóa thử nghiệm, có thể khác giữa các lần build. Nếu có xung đột chữ ký, sao lưu dữ liệu cần thiết trước khi gỡ bản cũ.
 
 ## Build
 
@@ -39,7 +46,7 @@ bash scripts/build-7zip.sh
 dir="$PWD/app/build/engine/CPP/7zip/Bundles/Alone2"
 make -C "$dir" -j4 -f makefile.gcc CFLAGS_WARN_WALL=-Wall
 export HDZIP_TEST_ENGINE="$dir/_o/7zz"
-gradle testDebugUnitTest assembleDebug
+gradle testBetaUnitTest assembleBeta
 ```
 
 ## Thành phần bên thứ ba

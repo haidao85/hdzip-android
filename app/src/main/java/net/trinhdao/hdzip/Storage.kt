@@ -13,7 +13,8 @@ import java.nio.file.*
 import java.nio.file.attribute.BasicFileAttributes
 
 data class InputDoc(val uri:Uri,val path:String,val bytes:Long?,val folder:Boolean=false)
-data class Opened(val root:File,val archive:File,val entries:List<Member>)
+data class Opened(val root:File,val archive:File,val entries:List<Member>,val original:SourceStamp?)
+data class Saved(val label:String,val folder:Uri?,val files:List<InputDoc>)
 
 class Storage(private val resolver:ContentResolver, private val cache:File,
               binary:File, stopped:()->Boolean, private val report:(String,Long,Long?,Long)->Unit) {
@@ -203,25 +204,29 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
         return found
     }
     // Commit a replacement only after the independently named new file is complete.
-    private fun replace(parent:Uri,old:Uri,actual:String,target:String):String {
-        val fresh=conflict(parent,actual) ?: return actual
-        if(fresh==old || conflict(parent,target)!=old) return actual
-        val save="HDZip-backup-"+java.util.UUID.randomUUID().toString()
+    private fun replace(parent:Uri,old:Uri,saved:Saved,target:String):Saved {
+        val fresh=saved.files.single().uri
+        if(fresh==old || conflict(parent,target)!=old) return saved
+        fun renamed(uri:Uri):Saved {
+            val result=runCatching { info(uri) }.getOrElse { saved.files.single().copy(uri=uri,path=target) }
+            return Saved(result.path,parent,listOf(result))
+        }
         if(parent.scheme=="file") {
             Files.move(file(fresh).toPath(),file(old).toPath(),StandardCopyOption.REPLACE_EXISTING)
-            return target
+            return renamed(old)
         }
+        val save="HDZip-backup-"+java.util.UUID.randomUUID().toString()
         val backup=runCatching { Docs.renameDocument(resolver,old,save) }.getOrNull()
-            ?: return "$actual (nơi lưu không cho thay thế)"
+            ?: return saved.copy(label=saved.label+" (nơi lưu không cho thay thế)")
         val new=runCatching { Docs.renameDocument(resolver,fresh,target) }.getOrNull()
         if(new==null) {
             val restored=runCatching { Docs.renameDocument(resolver,backup,target) }.getOrNull()
-            return if(restored!=null) "$actual (đã giữ bản gốc)" else "$actual · Bản gốc ở $save"
+            return saved.copy(label=saved.label+if(restored!=null) " (đã giữ bản gốc)" else " · Bản gốc ở $save")
         }
-        val label=runCatching { info(new).path }.getOrDefault(target)
+        val result=renamed(new)
         if(backup==new || !runCatching { Docs.deleteDocument(resolver,backup) }.getOrDefault(false))
-            return "$label · Còn bản sao $save"
-        return label
+            return result.copy(label=result.label+" · Còn bản sao $save")
+        return result
     }
     private fun unique(parent:Uri,base:String,suffix:String):String {
         val names=hashSetOf<String>()
@@ -231,20 +236,22 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
         while(name.lowercase() in names) name="$base (${n++})$suffix"
         return ZipCore.safeName(name)
     }
-    private fun publish(parent:Uri,mime:String,name:String,write:(Uri)->Unit):String {
+    private fun publish(parent:Uri,mime:String,name:String,members:List<InputDoc> = emptyList(),write:(Uri)->Unit):Saved {
         engine.check()
         val doc=newFile(parent,mime,name)
         try {
             write(doc)
             engine.check()
-            return runCatching { info(doc).path }.getOrDefault(name)
+            val output=runCatching { info(doc) }.getOrElse { InputDoc(doc,name,null) }
+            return if(mime==DIR) Saved(output.path,doc,members)
+                else Saved(output.path,parent,listOf(output))
         } catch(e:Exception) {
             if(!runCatching { if(doc.scheme=="file") { local.delete(file(doc),false);true } else Docs.deleteDocument(resolver,doc) }.getOrDefault(false))
                 throw IOException("Không thể dọn kết quả dở dang. Hãy kiểm tra $name.",e)
             throw e
         }
     }
-    fun pack(sources:List<InputDoc>,tree:Uri,base:String,opt:Options,pass:CharArray,overwrite:Uri?=null):String {
+    fun pack(sources:List<InputDoc>,tree:Uri,base:String,opt:Options,pass:CharArray,overwrite:Uri?=null):Saved {
         stage("Kiểm tra nguồn")
         val docs=ArrayList<InputDoc>()
         for(source in sources) {
@@ -315,6 +322,7 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
 
     fun open(uri:Uri,pass:CharArray):Opened {
         val doc=info(uri)
+        val original=if(uri.scheme=="file") SourceStamp.capture(file(uri)) else null
         val dir=temp()
         try {
             var archive=readable(doc) ?: File(dir,"source").apply {
@@ -338,13 +346,13 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
                 archive=tar
                 entries=engine.list(tar,pass,dir)
             }
-            return Opened(dir,archive,entries)
+            return Opened(dir,archive,entries,original)
         } catch(e:Exception) { remove(dir); throw e }
     }
 
     // Publish a single document without requesting access to the Downloads tree.
     @android.annotation.TargetApi(29)
-    private fun download(name:String,mime:String,write:(Uri)->Unit):String {
+    private fun download(name:String,mime:String,write:(Uri)->Unit):Saved {
         val values=android.content.ContentValues().apply {
             put("_display_name",name)
             put("mime_type",mime)
@@ -363,10 +371,11 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
             runCatching { resolver.delete(uri,null,null) }
             throw e
         }
-        return "Tải xuống/"+runCatching { info(uri).path }.getOrDefault(name)
+        val item=runCatching { info(uri) }.getOrElse { InputDoc(uri,name,null) }
+        return Saved("Tải xuống/"+item.path,null,listOf(item))
     }
 
-    fun extract(view:Opened,entries:List<Member>,tree:Uri?,plan:ExtractionPlan,pass:CharArray):String {
+    fun extract(view:Opened,entries:List<Member>,tree:Uri?,plan:ExtractionPlan,pass:CharArray):Saved {
         val parent=tree?.let { folderUri(it) }
         if(plan.direct) {
             val entry=entries.single()
@@ -383,7 +392,7 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
             if(parent==null && android.os.Build.VERSION.SDK_INT>=29)
                 return download(plan.name,mime,write)
             requireNotNull(parent)
-            return publish(parent,mime,unique(parent,plan.name.removeSuffix(ext),ext),write)
+            return publish(parent,mime,unique(parent,plan.name.removeSuffix(ext),ext),write=write)
         }
         requireNotNull(parent)
         val name=unique(parent,plan.name,"")
@@ -403,7 +412,8 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
             }
             stage(if(batch) "Lưu kết quả" else "Giải nén trực tiếp",total)
             engine.percent={}
-            return publish(parent,DIR,name) { root ->
+            val outputs=ArrayList<InputDoc>(files.size)
+            return publish(parent,DIR,name,outputs) { root ->
                 val dirs=hashMapOf("" to root)
                 var done=0L
                 for(entry in entries) {
@@ -419,6 +429,7 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
                     }
                     if(entry.folder) continue
                     val uri=newFile(at,"application/octet-stream",parts.last())
+                    val before=done
                     output(uri,entry.size).use { os ->
                         if(batch) {
                             val f=File(unpacked,entry.path)
@@ -432,6 +443,7 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
                             done+=current
                         }
                     }
+                    outputs.add(InputDoc(uri,relative,entry.size ?: (done-before)))
                 }
             }
         } finally { remove(work) }
