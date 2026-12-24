@@ -1,10 +1,13 @@
 name: HDZip APK
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
 permissions:
   contents: read
 jobs:
   apk:
+    if: github.event_name == 'workflow_dispatch' || github.event.before == '51d3e27d7857871665150cbcd7f42bc47738a058'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -31,14 +34,14 @@ jobs:
       - run: gradle testDebugUnitTest assembleDebug
       - name: Verify APK and native payload
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk HDZip-0.4.0-arm64.apk
-          apk=HDZip-0.4.0-arm64.apk
+          cp app/build/outputs/apk/debug/app-debug.apk HDZip-0.5.0-arm64.apk
+          apk=HDZip-0.5.0-arm64.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
           unzip -p "$apk" lib/arm64-v8a/lib7zz.so | cmp - app/src/main/jniLibs/arm64-v8a/lib7zz.so
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump xmltree "$apk" AndroidManifest.xml | grep extractNativeLibs
       - uses: actions/upload-artifact@v4
         with:
-          name: HDZip-0.4.0-arm64
-          path: HDZip-0.4.0-arm64.apk
+          name: HDZip-0.5.0-arm64
+          path: HDZip-0.5.0-arm64.apk
           retention-days: 7
           if-no-files-found: error

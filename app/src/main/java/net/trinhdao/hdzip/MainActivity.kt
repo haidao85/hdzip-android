@@ -15,7 +15,6 @@ import android.widget.*
 import android.webkit.MimeTypeMap
 import java.io.File
 import java.util.Date
-import java.util.concurrent.CancellationException
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
@@ -24,7 +23,11 @@ class MainActivity : Activity() {
         val archive get()=!dir && name.substringAfterLast('.',"").lowercase() in
             listOf("zip","7z","rar","tar","xz","bz2","gz","tgz","tbz2","txz","iso","zst")
     }
-    private val dark get()=resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+    private val dark get()=when(prefs.getInt("theme",0)) {
+        1 -> false
+        2 -> true
+        else -> resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+    }
     private val bg get()=Color.parseColor(if(dark) "#101820" else "#FAFCFE")
     private val ink get()=Color.parseColor(if(dark) "#EDF4FA" else "#172D44")
     private val muted get()=Color.parseColor(if(dark) "#A6B8C8" else "#51677A")
@@ -47,7 +50,51 @@ class MainActivity : Activity() {
     private lateinit var path:TextView
     private lateinit var toolbar:LinearLayout
     private lateinit var label:TextView
-    private lateinit var list:ListView
+    private lateinit var list:GridView
+    private lateinit var parentButton:TextView
+    private lateinit var layoutButton:TextView
+    private var grid=false
+    private var hidden=false
+    private var clipboard=listOf<File>()
+    private var cutting=false
+    private var pendingAccess=false
+    private val localMode get()=current?.scheme=="file"
+    private val rootDir get()=storage.local.root
+    private fun allAccess()=if(Build.VERSION.SDK_INT>=30) Environment.isExternalStorageManager()
+        else checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)==android.content.pm.PackageManager.PERMISSION_GRANTED
+    private fun requestStorage() {
+        pendingAccess=true
+        if(Build.VERSION.SDK_INT>=30) {
+            runCatching {
+                startActivity(Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,Uri.parse("package:$packageName")))
+            }.recoverCatching {
+                startActivity(Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            }.onFailure { pendingAccess=false;toast("Hãy bật quyền quản lý tất cả tệp cho HDZip trong Cài đặt") }
+        } else requestPermissions(arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE,android.Manifest.permission.WRITE_EXTERNAL_STORAGE),10)
+    }
+    override fun onResume() {
+        super.onResume()
+        if(pendingAccess && Build.VERSION.SDK_INT>=30) finishAccess()
+        if(localMode && !allAccess() && !busy) {
+            release();stack.clear();disk=emptyList();clipboard=emptyList();reset()
+        }
+    }
+    override fun onRequestPermissionsResult(code:Int,permissions:Array<out String>,results:IntArray) {
+        super.onRequestPermissionsResult(code,permissions,results)
+        if(code==10) finishAccess()
+    }
+    private fun finishAccess() {
+        pendingAccess=false
+        if(allAccess()) navigate(rootDir) else toast("Chưa cấp quyền. Bạn vẫn có thể dùng bộ chọn Android.")
+    }
+    private fun navigate(dir:File) {
+        val chain=runCatching {
+            storage.local.checked(dir,true)
+            generateSequence(dir) { if(it==rootDir) null else it.parentFile }.toList().asReversed()
+                .map { Uri.fromFile(it) to if(it==rootDir) "Bộ nhớ máy" else it.name }
+        }.getOrElse { toast("Không mở được đường dẫn");return }
+        loadDisk(chain)
+    }
     private lateinit var empty:LinearLayout
     private lateinit var filter:EditText
     private lateinit var plus:TextView
@@ -116,6 +163,8 @@ class MainActivity : Activity() {
         setTheme(if(dark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar)
         super.onCreate(state)
         sorting=prefs.getInt("order",0)
+        grid=prefs.getBoolean("grid",false)
+        hidden=prefs.getBoolean("hidden",false)
         window.statusBarColor=navy
         window.navigationBarColor=navy
         val root=box(true).apply {
@@ -134,27 +183,41 @@ class MainActivity : Activity() {
         }
         root.addView(filter,-1,dp(48))
         val strip=box().apply { setPadding(dp(15),0,dp(8),0);setBackgroundColor(bg) }
-        label=text("",13,muted)
+        parentButton=action("↑",green) { up() }.apply { textSize=23f;contentDescription="Lên một cấp" }
+        strip.addView(parentButton,dp(44),-1)
+        label=text("",12,muted)
         strip.fill(label)
         strip.addView(action("Sắp xếp ▾") { sortMenu(label.parent as View) })
-        root.addView(strip,-1,dp(46))
+        layoutButton=action("",green) {
+            grid=!grid
+            prefs.edit().putBoolean("grid",grid).apply()
+            list.numColumns=if(grid) GridView.AUTO_FIT else 1
+            refresh()
+        }.apply { textSize=21f }
+        strip.addView(layoutButton,dp(44),-1)
+        root.addView(strip,-1,dp(48))
         val frame=FrameLayout(this).apply { setBackgroundColor(bg) }
-        list=ListView(this).apply {
-            divider=null; setPadding(0,0,0,dp(84));clipToPadding=false
+        list=GridView(this).apply {
+            columnWidth=dp(148)
+            numColumns=if(grid) GridView.AUTO_FIT else 1
+            stretchMode=GridView.STRETCH_COLUMN_WIDTH
+            setPadding(0,0,0,dp(84));clipToPadding=false
             adapter=object:BaseAdapter() {
                 override fun getCount()=shown.size
                 override fun getItem(position:Int)=shown[position]
                 override fun getItemId(position:Int)=position.toLong()
                 override fun getView(position:Int,old:View?,parent:ViewGroup):View {
-                    val holder=old?.tag as? Holder ?: Holder()
+                    val holder=(old?.tag as? Holder)?.takeIf { it.tile==grid } ?: Holder(grid)
                     holder.bind(shown[position])
                     return holder.line
                 }
             }
         }
         frame.addView(list)
-        empty=box(true).apply { gravity=Gravity.CENTER; setPadding(dp(24),0,dp(24),dp(44)) }
-        frame.addView(empty)
+        empty=box(true).apply { gravity=Gravity.CENTER; setPadding(dp(24),0,dp(24),dp(24)) }
+        frame.addView(ScrollView(this).apply {
+            isFillViewport=true;addView(empty)
+        })
         plus=action("＋",white) { addMenu() }.apply {
             textSize=27f;contentDescription="Thêm"
             background=GradientDrawable().apply { shape=GradientDrawable.OVAL;setColor(Color.rgb(0,131,99)) }
@@ -173,7 +236,10 @@ class MainActivity : Activity() {
             override fun afterTextChanged(s:Editable?) { refresh() }
         })
         refresh()
-        prefs.getString("root",null)?.let { raw ->
+        if(allAccess()) {
+            val last=prefs.getString("lastDir",null)?.let { File(it) }
+            navigate(last?.takeIf { it.isDirectory && it.canRead() && runCatching { storage.local.checked(it,true) }.isSuccess } ?: rootDir)
+        } else if(prefs.getBoolean("preferTree",false)) prefs.getString("root",null)?.let { raw ->
             val tree=Uri.parse(raw)
             if(contentResolver.persistedUriPermissions.any { it.uri==tree && it.isReadPermission }) mount(tree)
         }
@@ -186,17 +252,14 @@ class MainActivity : Activity() {
     private inner class Glyph:View(this@MainActivity) {
         val p=Paint(Paint.ANTI_ALIAS_FLAG)
         lateinit var row:Row
-        var selectedMark=false
         override fun onDraw(c:Canvas) {
             val w=width.toFloat()
             p.color=when {
-                selectedMark -> green
                 row.dir -> Color.rgb(240,166,46)
                 row.archive -> Color.rgb(0,138,105)
                 else -> Color.rgb(71,108,152)
             }
-            if(selectedMark) c.drawCircle(w/2,w/2,w*.41f,p)
-            else if(row.dir) {
+            if(row.dir) {
                 c.drawRoundRect(0f,w*.16f,w*.45f,w*.5f,6f,6f,p)
                 c.drawRoundRect(0f,w*.26f,w,w*.87f,6f,6f,p)
                 p.color=Color.rgb(255,193,73)
@@ -204,39 +267,46 @@ class MainActivity : Activity() {
                 return
             } else c.drawRoundRect(w*.08f,w*.03f,w*.92f,w*.97f,dp(5).toFloat(),dp(5).toFloat(),p)
             p.color=white;p.textAlign=Paint.Align.CENTER;p.isFakeBoldText=true
-            p.textSize=if(selectedMark) w*.48f else w*.24f
-            c.drawText(if(selectedMark) "✓" else row.name.substringAfterLast('.', "FILE").take(4).uppercase(),
+            p.textSize=w*.24f
+            c.drawText(row.name.substringAfterLast('.', "FILE").take(4).uppercase(),
                 w*.5f,w*.5f-(p.ascent()+p.descent())/2,p)
         }
     }
-    private val date by lazy { java.text.SimpleDateFormat("dd/MM/yy",java.util.Locale.getDefault()) }
-    private inner class Holder {
-        val line=box()
+    private val date by lazy { java.text.SimpleDateFormat("dd/MM/yy HH:mm",java.util.Locale.getDefault()) }
+    private inner class Holder(val tile:Boolean) {
+        val line=box(tile)
         val icon=Glyph()
         val name=text("",16)
         val meta=text("",12,muted)
         val stamp=text("",12,muted)
-        val more=text("⋮",23,muted)
+        val mark=CheckBox(this@MainActivity).apply { isFocusable=false }
         init {
             line.tag=this
-            line.setPadding(dp(14),dp(5),0,dp(5))
-            line.minimumHeight=dp(66)
-            line.addView(icon,dp(40),dp(40))
+            line.setPadding(dp(12),dp(5),0,dp(5))
+            line.minimumHeight=dp(64)
+            val top=if(tile) box() else line
+            top.addView(icon,dp(38),dp(38))
             val col=box(true)
-            col.setPadding(dp(13),0,0,0)
+            col.setPadding(if(tile) 0 else dp(12),0,0,0)
             name.ellipsize=TextUtils.TruncateAt.MIDDLE
             col.addView(name,-1,-2)
-            val sub=box()
-            sub.setPadding(0,dp(4),0,0)
-            sub.fill(meta);sub.addView(stamp)
+            val sub=box(tile)
+            sub.setPadding(0,dp(3),0,0)
+            if(tile) sub.addView(meta,-1,-2) else sub.fill(meta)
+            sub.addView(stamp)
             col.addView(sub,-1,-2)
-            line.fill(col)
-            more.gravity=Gravity.CENTER
-            line.addView(more,dp(44),dp(50))
+            if(tile) {
+                top.fill(View(this@MainActivity))
+                line.addView(top,-1,-2)
+                line.addView(col,-1,-2)
+            } else line.fill(col)
+            top.addView(mark,dp(46),dp(48))
         }
         fun bind(row:Row) {
-            icon.row=row; icon.selectedMark=row in selection; icon.invalidate()
-            line.setBackgroundColor(if(icon.selectedMark) 0x2210B981 else bg)
+            icon.row=row;icon.invalidate()
+            mark.isChecked=row in selection
+            mark.contentDescription="Chọn "+row.name
+            line.setBackgroundColor(if(mark.isChecked) 0x2210B981 else bg)
             name.text=row.name
             meta.text=when {
                 row.dir && row.doc==null -> "${row.members.size} mục"
@@ -245,10 +315,15 @@ class MainActivity : Activity() {
             }
             stamp.text=if(row.date>0) date.format(Date(row.date)) else ""
             line.setOnClickListener { if(selection.isNotEmpty()) toggle(row) else open(row) }
-            line.setOnLongClickListener { toggle(row);true }
+            val hold=View.OnLongClickListener {
+                if(!busy) actions(if(row in selection) selection.toList() else listOf(row))
+                true
+            }
+            line.setOnLongClickListener(hold)
+            icon.setOnLongClickListener(hold)
+            mark.setOnLongClickListener(hold)
             icon.setOnClickListener { toggle(row) }
-            more.contentDescription="Tác vụ cho "+row.name
-            more.setOnClickListener { rowMenu(more,row) }
+            mark.setOnClickListener { toggle(row) }
         }
     }
     private fun rows():List<Row> {
@@ -261,20 +336,27 @@ class MainActivity : Activity() {
     }
     private fun refresh() {
         val q=filter.text.toString().trim()
-        val data=rows().filter { it.name.contains(q,true) }
+        val data=rows().filter { it.name.contains(q,true) && (archive!=null || hidden || !it.name.startsWith(".")) }
+        if(selection.isNotEmpty()) selection.retainAll(data.toSet())
         shown=data.sortedWith(compareByDescending<Row> { it.dir }
             .thenByDescending { if(sorting==1) it.date else if(sorting==2) it.size ?: 0L else 0L }
             .thenBy { it.name.lowercase() })
-        label.text="${shown.size} mục"
+        val free=if(localMode && archive==null) "  ·  Trống "+size(rootDir.usableSpace) else ""
+        label.text="${shown.size} mục$free"
+        layoutButton.text=if(grid) "☰" else "⊞"
+        layoutButton.contentDescription=if(grid) "Danh sách" else "Lưới"
         empty.removeAllViews()
-        empty.visibility=if(shown.isEmpty()) View.VISIBLE else View.GONE
+        (empty.parent as View).visibility=if(shown.isEmpty()) View.VISIBLE else View.GONE
         if(shown.isEmpty()) {
             if(current==null && archive==null) {
-                empty.addView(ImageView(this).apply { setImageResource(applicationInfo.icon) },dp(60),dp(60))
-                empty.addView(text("HDZip",22,ink,true).apply { gravity=Gravity.CENTER },-1,dp(58))
-                empty.addView(action("Chọn thư mục để duyệt",white) { chooseFolder() }.apply {
+                empty.addView(text("Duyệt bộ nhớ máy",19,ink,true).apply { gravity=Gravity.CENTER },-1,dp(44))
+                empty.addView(text("Cho phép HDZip quản lý tệp để mở Download, nén và di chuyển tệp giữa các thư mục.",14,muted).apply {
+                    setSingleLine(false);gravity=Gravity.CENTER;setPadding(0,0,0,dp(16))
+                },-1,-2)
+                empty.addView(action("Cấp quyền quản lý tệp",white) { requestStorage() }.apply {
                     background=GradientDrawable().apply { cornerRadius=dp(12).toFloat();setColor(Color.rgb(0,126,94)) }
                 },-1,dp(50))
+                empty.addView(action("Chỉ chọn một thư mục") { chooseFolder() },-1,dp(48))
                 empty.addView(action("Mở tệp nén") { external(false) },-1,dp(54))
                 empty.addView(action("Nén tệp") { external(true) },-1,dp(48))
             } else empty.addView(text(if(q.isEmpty()) "Thư mục trống" else "Không tìm thấy",16,muted).apply { gravity=Gravity.CENTER },-1,-2)
@@ -285,9 +367,10 @@ class MainActivity : Activity() {
     private fun controls() {
         val picking=selection.isNotEmpty()
         val inside=archive!=null
+        parentButton.visibility=if(!picking && (inside || stack.size>1)) View.VISIBLE else View.GONE
         toolbar.removeAllViews()
-        tool(if(picking) "×" else if(inside || stack.size>1) "←" else "☰","Điều hướng") {
-            if(picking || inside || stack.size>1) up() else places(it)
+        tool(if(picking) "×" else if(inside) "←" else "☰","Điều hướng") {
+            if(picking || inside) up() else locations(it)
         }
         val col=box(true)
         title=text(when {
@@ -297,12 +380,20 @@ class MainActivity : Activity() {
         },18,white,true)
         path=text(when {
             inside -> "Kho nén  /  $archiveName/"+prefix
+            localMode -> current!!.path.orEmpty()
             stack.isEmpty() -> "Trên thiết bị"
             else -> stack.joinToString("  /  ") { it.second }
         },12,Color.rgb(186,211,227))
         path.ellipsize=TextUtils.TruncateAt.START
         col.addView(title,-1,-2);col.addView(path,-1,-2);toolbar.fill(col)
-        if(picking) tool("☑","Chọn tất cả") { selection.addAll(shown);controls() }
+        if(picking) {
+            tool("☑","Chọn tất cả") { selection.addAll(shown);controls() }
+            if(localMode && !inside) toolbar.addView(ImageView(this).apply {
+                setImageResource(android.R.drawable.ic_menu_delete);setColorFilter(white)
+                contentDescription="Xóa mục đã chọn";setPadding(dp(10),dp(10),dp(10),dp(10))
+                setOnClickListener { confirmDelete(selectedFiles(selection.toList())) }
+            },dp(46),dp(48))
+        }
         else {
             val search=ImageView(this).apply {
                 setImageResource(android.R.drawable.ic_menu_search);setColorFilter(white)
@@ -316,16 +407,23 @@ class MainActivity : Activity() {
             }
             toolbar.addView(search,dp(46),dp(46))
         }
-        tool("⋮","Tùy chọn") { places(it) }
+        tool("⋮","Tùy chọn") { if(picking) actions(selection.toList()) else places(it) }
         plus.visibility=if(!picking && !inside && current!=null) View.VISIBLE else View.GONE
         bottom.removeAllViews()
-        bottom.visibility=if(picking || inside) View.VISIBLE else View.GONE
+        bottom.visibility=if(picking || inside || localMode && clipboard.isNotEmpty()) View.VISIBLE else View.GONE
         if(inside) bottom.fill(action(if(picking) "Giải nén đã chọn" else "Giải nén tất cả",white) {
             extract(if(picking) selection.flatMap { it.members } else archive!!.entries)
         }) else if(picking) {
-            bottom.fill(action("Nén",white) { pack(selection.mapNotNull { it.doc }) })
-            if(selection.singleOrNull()?.archive==true)
-                bottom.fill(action("Giải nén",white) { openArchive(selection.first().doc!!,true) })
+            if(localMode) {
+                bottom.fill(action("Sao chép",white) { clip(selection.toList(),false) })
+                bottom.fill(action("Cắt",white) { clip(selection.toList(),true) })
+            }
+            val one=selection.singleOrNull()
+            if(one!=null && one.archive) bottom.fill(action("Giải nén",white) { openArchive(one.doc!!,true) })
+            else bottom.fill(action("Nén",white) { pack(selection.mapNotNull { it.doc }) })
+        } else if(localMode && clipboard.isNotEmpty()) {
+            bottom.fill(action("Hủy",white) { clipboard=emptyList();controls() })
+            bottom.fill(action("Dán (${clipboard.size})",white) { paste() })
         }
         (list.adapter as BaseAdapter).notifyDataSetChanged()
     }
@@ -333,41 +431,217 @@ class MainActivity : Activity() {
         val items=mutableListOf<Pair<String,()->Unit>>()
         if(archive!=null) items.add("Đóng tệp nén" to { closeArchive() })
         else {
-            items.add("Chọn thư mục" to { chooseFolder() })
+            if(current!=null) {
+                items.add("Tạo thư mục" to { createFolder() })
+                if(shown.isNotEmpty()) items.add("Chọn tất cả" to { selection.addAll(shown);controls() })
+                if(localMode && clipboard.isNotEmpty()) items.add("Dán" to { paste() })
+                items.add((if(hidden) "Ẩn tệp ẩn" else "Hiện tệp ẩn") to {
+                    hidden=!hidden;prefs.edit().putBoolean("hidden",hidden).apply();refresh()
+                })
+            }
+            items.add("Giao diện" to {
+                AlertDialog.Builder(this).setTitle("Giao diện").setSingleChoiceItems(arrayOf("Theo hệ thống","Sáng","Tối"),prefs.getInt("theme",0)) { d,i ->
+                    prefs.edit().putInt("theme",i).apply();d.dismiss();recreate()
+                }.show()
+            })
+            items.add("Chọn thư mục Android" to { chooseFolder() })
             items.add("Mở tệp nén" to { external(false) })
             items.add("Nén tệp" to { external(true) })
             items.add("Nén thư mục" to { chooseFolder(5) })
             if(current!=null) items.add("Làm mới" to { loadDisk(stack.toList()) })
         }
-        items.add("HDZip 0.4.0" to {
-            AlertDialog.Builder(this).setTitle("HDZip 0.4.0 · ARM64")
-                .setMessage("7-Zip 26.06 · Igor Pavlov\nGiữ một mục để chọn nhiều tệp. Chạm biểu tượng để chọn nhanh.\nGiữ ứng dụng mở trong khi xử lý.")
+        items.add("HDZip 0.5.0" to {
+            AlertDialog.Builder(this).setTitle("HDZip 0.5.0 · ARM64")
+                .setMessage("7-Zip 26.06 · Igor Pavlov\nNhấn giữ để mở tác vụ. Chạm ô bên phải để chọn nhiều mục.\nGiữ ứng dụng mở trong khi xử lý.")
                 .setPositiveButton("Đóng",null).show()
         })
         menu(v,items)
     }
+    private fun locations(anchor:View) {
+        val items=mutableListOf<Pair<String,()->Unit>>()
+        if(allAccess()) {
+            items.add("Bộ nhớ máy" to { navigate(rootDir) })
+            for(name in listOf("Download","Documents","DCIM","Movies","Music","Pictures")) {
+                val dir=File(rootDir,name)
+                if(dir.isDirectory) items.add(name to { navigate(dir) })
+            }
+            for(path in favorites().sorted()) {
+                val dir=File(path)
+                items.add("★ "+dir.name to {
+                    if(dir.isDirectory) navigate(dir) else {
+                        favorite(dir,false);toast("Thư mục không còn tồn tại")
+                    }
+                })
+            }
+        } else items.add("Cấp quyền quản lý tệp" to { requestStorage() })
+        items.add("Chọn thư mục Android" to { chooseFolder() })
+        menu(anchor,items)
+    }
+    private fun favorites()=prefs.getStringSet("favorites",null).orEmpty().toMutableSet()
+    private fun favorite(dir:File,add:Boolean) {
+        val paths=favorites()
+        if(add) paths.add(dir.path) else paths.remove(dir.path)
+        prefs.edit().putStringSet("favorites",paths).apply()
+    }
+    private fun destination(dir:File) {
+        job("Chọn nơi lưu",{
+            storage.browse(Uri.fromFile(dir)).map { it.first }.filter { it.folder && (hidden || !it.path.startsWith(".")) }
+                .sortedBy { it.path.lowercase() }
+        }) { dirs ->
+            val up=dir!=rootDir
+            val names=(if(up) listOf("↑   Lên một cấp") else emptyList())+dirs.map { it.path }
+            AlertDialog.Builder(this).setTitle(if(up) dir.name else "Bộ nhớ máy")
+                .setItems(names.toTypedArray()) { _,index ->
+                    destination(if(up && index==0) dir.parentFile!! else File(dir,names[index]))
+                }
+                .setNeutralButton("Android") { _,_-> chooseFolder(2) }
+                .setNegativeButton("Hủy") { _,_-> pending=null }
+                .setOnCancelListener { pending=null }
+                .setPositiveButton("Chọn") { _,_-> val cb=pending;pending=null;cb?.invoke(Uri.fromFile(dir)) }
+                .show()
+        }
+    }
+    private fun createFolder() {
+        val edit=field("Tên thư mục")
+        val form=form();form.addView(edit)
+        dialog("Thư mục mới",form,"Tạo") {
+            val n=edit.text.toString().trim()
+            if(runCatching { ZipCore.safeName(n) }.isFailure) { edit.error="Tên không hợp lệ";return@dialog false }
+            val dir=current!!
+            job("Tạo thư mục",{ storage.mkdir(dir,n) }) { reload() }
+            true
+        }
+    }
     private fun addMenu()=menu(plus,listOf(
-        "Tạo thư mục" to {
-            val edit=field("Tên thư mục")
-            AlertDialog.Builder(this).setTitle("Thư mục mới").setView(edit)
-                .setPositiveButton("Tạo") { _,_->
-                    val n=edit.text.toString().trim()
-                    job("Tạo thư mục",{ storage.mkdir(current!!,n) }) { reload() }
-                }.setNegativeButton("Hủy",null).show()
-        },
+        "Tạo thư mục" to { createFolder() },
         "Tạo tệp nén" to { external(true) },
         "Nén thư mục" to { chooseFolder(5) }
     ))
-    private fun rowMenu(v:View,r:Row) {
-        val items=mutableListOf<Pair<String,()->Unit>>()
-        if(r.dir || r.doc!=null) items.add("Mở" to { open(r) })
-        if(r.doc==null) items.add("Giải nén" to { extract(r.members) })
-        else {
-            if(r.archive) items.add("Giải nén…" to { openArchive(r.doc,true) })
-            items.add("Nén…" to { pack(listOf(r.doc)) })
+    private fun selectedFiles(rows:List<Row>)=rows.map { File(requireNotNull(it.doc!!.uri.path)) }
+    private fun clip(rows:List<Row>,move:Boolean) {
+        clipboard=selectedFiles(rows)
+        cutting=move
+        selection.clear();controls()
+        toast("Mở thư mục đích rồi chọn Dán")
+    }
+    private fun paste() {
+        val src=clipboard
+        val move=cutting
+        val dest=current!!
+        job(if(move) "Di chuyển" else "Sao chép",{
+            storage.transfer(src,storage.file(dest),move)
+        }) {
+            clipboard=emptyList()
+            toast(if(move) "Đã di chuyển ${src.size} mục" else "Đã sao chép ${src.size} mục")
+            reload()
         }
-        items.add((if(r in selection) "Bỏ chọn" else "Chọn") to { toggle(r) })
-        menu(v,items)
+    }
+    private fun confirmDelete(files:List<File>) {
+        val label=files.singleOrNull()?.name ?: "${files.size} mục"
+        AlertDialog.Builder(this).setTitle("Xóa vĩnh viễn $label?")
+            .setMessage("Bao gồm mọi tệp con và tệp ẩn. Không thể hoàn tác.")
+            .setNegativeButton("Hủy",null).setPositiveButton("Xóa") { _,_->
+                job("Đang xóa",{ files.forEach { storage.local.delete(it) } },
+                    { toast(it.message ?: "Không xóa được");reload() }) { reload() }
+            }.show()
+    }
+    private fun rename(file:File) {
+        val edit=field("Tên mới").apply { setText(file.name);selectAll() }
+        val form=form();form.addView(edit)
+        dialog("Đổi tên",form,"Lưu") {
+            val name=edit.text.toString().trim()
+            if(runCatching { ZipCore.safeName(name) }.isFailure) { edit.error="Tên không hợp lệ";return@dialog false }
+            if(name!=file.name) job("Đổi tên",{ storage.local.rename(file,name) }) { dest ->
+                if(file.path in favorites()) { favorite(file,false);favorite(dest,true) }
+                reload()
+            }
+            true
+        }
+    }
+    private fun quick(rows:List<Row>,format:String) {
+        val docs=rows.map { it.doc!! }
+        val dest=current!!
+        val one=docs.singleOrNull()
+        val name=when {
+            one==null -> if(localMode && stack.size==1) "HDZip" else stack.last().second
+            one.folder -> one.path
+            else -> Options.stem(one.path)
+        }
+        val level=if(docs.all { !it.folder && Options.store(it.path) }) 0 else 3
+        job("Nén $name.$format",{
+            storage.pack(docs,dest,name,Options(format,level),charArrayOf())
+        }) { toast("Đã lưu $it");reload() }
+    }
+    private fun actions(rows:List<Row>) {
+        if(rows.isEmpty() || busy) return
+        val one=rows.singleOrNull()
+        val items=mutableListOf<Pair<String,()->Unit>>()
+        if(one!=null && (one.dir || one.doc!=null)) items.add("Mở" to { open(one) })
+        if(archive!=null) {
+            items.add("Giải nén…" to { extract(rows.flatMap { it.members }) })
+        } else {
+            if(one!=null && one.archive) items.add("Giải nén…" to { openArchive(one.doc!!,true) })
+            items.add("Nén nhanh ZIP" to { quick(rows,"zip") })
+            items.add("Nén nhanh 7Z" to { quick(rows,"7z") })
+            items.add("Nén…" to { pack(rows.map { it.doc!! }) })
+            if(localMode) {
+                val files=selectedFiles(rows)
+                items.add("Sao chép" to { clip(rows,false) })
+                items.add("Cắt" to { clip(rows,true) })
+                if(clipboard.isNotEmpty()) items.add("Dán tại đây" to { paste() })
+                if(one!=null) {
+                    val file=files.single()
+                    items.add("Đổi tên" to { rename(file) })
+                    if(one.dir) {
+                        val add=file.path !in favorites()
+                        items.add((if(add) "Thêm vào yêu thích" else "Bỏ yêu thích") to {
+                            favorite(file,add);toast(if(add) "Đã thêm vào ☰" else "Đã bỏ yêu thích")
+                        })
+                    }
+                }
+                items.add("Xóa…" to { confirmDelete(files) })
+            }
+        }
+        if(one!=null) {
+            items.add("Thông tin" to {
+                val details=listOfNotNull(
+                    if(localMode && archive==null) one.doc?.uri?.path else one.name,
+                    if(one.dir) "Thư mục" else size(one.size),
+                    if(one.date>0) date.format(Date(one.date)) else null)
+                AlertDialog.Builder(this).setTitle("Thông tin").setMessage(details.joinToString("\n"))
+                    .setPositiveButton("Đóng",null).show()
+            })
+            items.add((if(one in selection) "Bỏ chọn" else "Chọn") to { toggle(one) })
+        }
+        if(selection.isNotEmpty() && selection.size<shown.size)
+            items.add("Chọn tất cả" to { selection.addAll(shown);controls() })
+        val sheet=Dialog(this)
+        sheet.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val body=box(true).apply { setBackgroundColor(bg) }
+        val header=text(one?.name ?: "${rows.size} mục",18,ink,true).apply {
+            gravity=Gravity.CENTER_VERTICAL;setPadding(dp(20),0,dp(20),0)
+        }
+        body.addView(header,-1,dp(58))
+        body.addView(View(this).apply { setBackgroundColor(0x33778899) },-1,dp(1))
+        val commands=box(true)
+        items.forEach { (label,run) ->
+            val item=text(label,16,when {
+                label.startsWith("Xóa") -> if(dark) 0xffff9999.toInt() else 0xffb12831.toInt()
+                label.startsWith("Nén nhanh") -> green
+                else -> ink
+            }).apply {
+                gravity=Gravity.CENTER_VERTICAL;setPadding(dp(20),0,dp(20),0)
+                setOnClickListener { sheet.dismiss();run() }
+            }
+            commands.addView(item,-1,dp(48))
+        }
+        body.addView(ScrollView(this).apply { addView(commands) },-1,-2)
+        sheet.setContentView(body)
+        sheet.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT));setGravity(Gravity.BOTTOM)
+            setLayout(-1,-2)
+        }
+        sheet.show()
     }
     private fun toggle(row:Row) {
         if(!selection.add(row)) selection.remove(row)
@@ -387,7 +661,8 @@ class MainActivity : Activity() {
             r.dir -> loadDisk(stack+(d.uri to r.name))
             r.archive -> openArchive(d)
             else -> runCatching {
-                startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(d.uri,contentResolver.getType(d.uri)
+                val uri=if(d.uri.scheme=="file") androidx.core.content.FileProvider.getUriForFile(this,"$packageName.files",storage.file(d.uri)) else d.uri
+                startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,contentResolver.getType(uri)
                     ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(r.name.substringAfterLast('.').lowercase()) ?: "*/*")
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
             }.onFailure { toast("Không có ứng dụng mở tệp này") }
@@ -413,6 +688,7 @@ class MainActivity : Activity() {
     private fun loadDisk(next:List<Pair<Uri,String>>) {
         job("Đọc thư mục",{ storage.browse(next.last().first) }) { result ->
             stack.clear();stack.addAll(next)
+            if(localMode) prefs.edit().putBoolean("preferTree",false).putString("lastDir",current!!.path).apply()
             disk=result.map { (d,time)->Row(d.path,d.folder,d.bytes,time,d) }
             reset()
         }
@@ -443,7 +719,7 @@ class MainActivity : Activity() {
                 runCatching {
                     contentResolver.takePersistableUriPermission(uri,flags)
                     val old=prefs.getString("root",null)
-                    prefs.edit().putString("root",uri.toString()).apply()
+                    prefs.edit().putBoolean("preferTree",true).putString("root",uri.toString()).apply()
                     if(old!=null && old!=uri.toString()) contentResolver.releasePersistableUriPermission(Uri.parse(old),3)
                 }
                 mount(uri)
@@ -498,7 +774,7 @@ class MainActivity : Activity() {
                 dest=uri
                 b.text="Lưu tại "+runCatching { storage.info(uri).path }.getOrDefault("thư mục đã chọn")+"  ·  Đổi"
             }
-            chooseFolder(2)
+            if(localMode) destination(storage.file(current!!)) else chooseFolder(2)
         }
         form.addView(b,-1,-2)
         return { dest }

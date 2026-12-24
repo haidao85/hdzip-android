@@ -1,12 +1,13 @@
-# HDZip Android 0.4.0 Beta
+# HDZip Android 0.5.0 Beta
 
-Trình duyệt tệp và kho nén cho Android 8 trở lên, CPU ARM64. HDZip dùng 7-Zip 26.06 C++ và bộ chọn tài liệu của Android. Không yêu cầu quyền Internet hoặc quyền quản lý toàn bộ tệp.
+Trình duyệt tệp và kho nén cho Android 8 trở lên, CPU ARM64. HDZip dùng 7-Zip 26.06 C++. Không yêu cầu quyền Internet.
 
 ## Sử dụng
 
-- Lần đầu, chọn một thư mục để duyệt. HDZip ghi nhớ thư mục được cấp quyền. Dùng menu để chuyển thư mục, mở tệp từ nơi khác hoặc nén thư mục. Nếu Android không cho chọn cả thư mục Download, hãy chọn thư mục con hoặc dùng Mở tệp nén.
-- Chạm tên để mở thư mục hoặc xem kho nén. Chạm biểu tượng hoặc nhấn giữ để chọn nhiều mục trong cùng thư mục. Dùng kính lúp để tìm trong thư mục hiện tại. Có thể sắp xếp theo tên, thời gian hoặc dung lượng.
-- Chọn các mục rồi nhấn Nén, hoặc dùng menu ⋮ của từng mục. Hộp thoại cho phép đặt tên, nơi lưu, định dạng, mức nén, mật khẩu và số luồng. Dấu + cho phép tạo thư mục hoặc chọn nguồn nén.
+- Chọn **Cấp quyền quản lý tệp** và bật quyền cho HDZip để duyệt bộ nhớ dùng chung của máy, kể cả Download. Ứng dụng ghi nhớ vị trí gần nhất. Android vẫn giới hạn các vùng riêng tư. Có thể chỉ chọn thư mục bằng bộ chọn Android, khi đó các thao tác quản lý tệp trực tiếp sẽ bị giới hạn.
+- ☰ mở bộ nhớ máy, các vị trí thường dùng và thư mục yêu thích. ↑ lên một cấp. Dùng kính lúp để tìm trong thư mục hiện tại. Có thể đổi danh sách/lưới, sắp xếp, bật tệp ẩn và chọn giao diện sáng/tối.
+- Nhấn giữ một mục để mở tác vụ. Đánh dấu ô bên phải để chọn nhiều mục rồi chạm ⋮. Có thể sao chép hoặc cắt, đi tới thư mục khác rồi dán. Khi trùng tên, đổi tên trước khi dán. Xóa là vĩnh viễn, bao gồm nội dung thư mục và tệp ẩn.
+- Nén nhanh ZIP/7Z lưu vào thư mục hiện tại, tự đánh số nếu trùng tên. Chọn **Nén…** để đặt tên, nơi lưu, định dạng, mức nén, mật khẩu và số luồng.
 - Trong kho nén, chọn một hoặc nhiều mục rồi nhấn Giải nén. Không chọn mục nào để giải nén toàn bộ kho. Mặc định lưu ở thư mục đang duyệt. Khi mở tệp bên ngoài mà chưa chọn thư mục, kết quả một tệp vào Tải xuống trên Android 10 trở lên.
 - Giữ ứng dụng mở trong lúc xử lý. Tốc độ và thời gian còn lại là ước tính theo từng giai đoạn.
 
