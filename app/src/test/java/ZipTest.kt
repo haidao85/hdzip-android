@@ -67,4 +67,69 @@ class ZipTest {
         engine.unpack(rar,out,charArrayOf())
         assertEquals("HDZip",File(out,"a.txt").readText())
     }
+    @Test fun streamingFormats() {
+        val dir=tmp.newFolder()
+        for (f in listOf("zip","7z","gz","bz2","xz")) {
+            for(level in if(f=="zip" || f=="7z") listOf(0,1,5) else listOf(1,7)) {
+                val opt=Options(f,level)
+                val archive=File(tmp.root,"video-$level.$f")
+                val out=ByteArrayOutputStream()
+                engine.create(dir,archive,opt,charArrayOf(),"phim thử.mp4" to payload.inputStream(),
+                    if(opt.writableStream) out else null)
+                if(opt.writableStream) archive.writeBytes(out.toByteArray())
+                val m=engine.list(archive,charArrayOf(),dir).single()
+                val result=ByteArrayOutputStream()
+                engine.read(archive,m,result,charArrayOf(),dir)
+                assertArrayEquals("$f level $level",payload,result.toByteArray())
+            }
+        }
+    }
+    @Test fun tarFormats() {
+        val input=tmp.newFolder()
+        val sub=File(input,"Thư mục").apply { mkdir() }
+        File(sub,"dữ liệu").writeBytes(payload)
+        for(f in listOf("tar","tar.gz","tar.bz2","tar.xz")) {
+            val archive=File(tmp.root,"file.$f")
+            val out=ByteArrayOutputStream()
+            engine.create(input,archive,Options(f),charArrayOf(),dest=out)
+            archive.writeBytes(out.toByteArray())
+            val tar=if(f=="tar") archive else File(tmp.root,"check.tar").also { tar ->
+                val m=engine.list(archive,charArrayOf(),input).single()
+                tar.outputStream().use { engine.read(archive,m,it,charArrayOf(),input) }
+            }
+            val entry=engine.list(tar,charArrayOf(),input).single { !it.folder }
+            assertEquals("Thư mục/dữ liệu",entry.path)
+            val data=ByteArrayOutputStream()
+            engine.read(tar,entry,data,charArrayOf(),input)
+            assertArrayEquals(payload,data.toByteArray())
+        }
+    }
+    @Test fun selectEncrypted() {
+        val input=tmp.newFolder()
+        val pass="secret".toCharArray()
+        val sub=File(input,"folder").apply { mkdir() }
+        File(sub,"[1] a.txt").writeBytes(payload)
+        File(sub,"[2] a.txt").writeText("ignored")
+        for(f in listOf("7z","zip")) {
+            val archive=File(tmp.root,"test.$f")
+            engine.pack(input,archive,f,pass)
+            val entries=engine.list(archive,pass,tmp.root)
+            val selected=entries.single { it.path.endsWith("[1] a.txt") }
+            val data=ByteArrayOutputStream()
+            engine.read(archive,selected,data,pass,tmp.root)
+            assertArrayEquals(payload,data.toByteArray())
+            val out=File(tmp.root,"result$f")
+            engine.unpack(archive,out,pass,listOf(selected))
+            assertTrue(File(out,selected.path).isFile)
+            assertFalse(File(out,"folder/[2] a.txt").exists())
+        }
+    }
+    @Test fun largeSizesAndPaths() {
+        val entries=ZipCore.parse("Path = data.bin\nSize = 21474836480\n\n","n")
+        assertEquals(21474836480L,ZipCore.total(entries))
+        assertThrows(IllegalArgumentException::class.java) { ZipCore.parse("Path = ../x\nSize = 12","n") }
+        assertThrows(IllegalArgumentException::class.java) { ZipCore.parse("Path = x\nSize = 12\nSymbolic Link = y","n") }
+        assertTrue(Options.store("test.MP4"))
+        assertEquals("abc",Options.stem("abc.tar.gz"))
+    }
 }

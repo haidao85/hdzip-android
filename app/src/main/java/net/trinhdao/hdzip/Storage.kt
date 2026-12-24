@@ -2,100 +2,350 @@ package net.trinhdao.hdzip
 
 import android.content.ContentResolver
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.DocumentsContract as Docs
 import android.provider.OpenableColumns
+import android.system.Os
+import android.system.OsConstants
+import android.os.ParcelFileDescriptor
 import java.io.*
-import java.util.UUID
+import java.nio.file.*
+import java.nio.file.attribute.BasicFileAttributes
 
-class Storage(private val resolver: ContentResolver) {
-    fun name(uri: Uri): String {
-        val column = OpenableColumns.DISPLAY_NAME
-        return resolver.query(uri,arrayOf(column),null,null,null)?.use {
-            if (it.moveToFirst()) it.getString(0) else null
-        } ?: "Tệp"
+data class InputDoc(val uri:Uri,val path:String,val bytes:Long?,val folder:Boolean=false)
+data class Opened(val root:File,val archive:File,val entries:List<Member>)
+
+class Storage(private val resolver:ContentResolver, private val cache:File,
+              binary:File, stopped:()->Boolean, private val report:(String,Long,Long?,Long)->Unit) {
+    private val engine=ZipCore(binary,stopped)
+    private var phase=""
+    private var size:Long?=null
+    private var start=0L
+    private var last=0L
+
+    companion object {
+        private const val DIR=Docs.Document.MIME_TYPE_DIR
+        fun remove(root:File) {
+            if(!root.exists()) return
+            runCatching {
+                Files.walkFileTree(root.toPath(),object:SimpleFileVisitor<Path>() {
+                    override fun visitFile(f:Path,a:BasicFileAttributes):FileVisitResult {
+                        Files.deleteIfExists(f)
+                        return FileVisitResult.CONTINUE
+                    }
+                    override fun postVisitDirectory(d:Path,e:IOException?):FileVisitResult {
+                        Files.deleteIfExists(d)
+                        return FileVisitResult.CONTINUE
+                    }
+                })
+            }
+        }
+        fun folderUri(tree:Uri):Uri=Docs.buildDocumentUriUsingTree(tree,Docs.getTreeDocumentId(tree))
     }
 
-    private fun input(uri: Uri) = (resolver.openInputStream(uri) ?: error("Không đọc được tệp")).buffered(131072)
-    private fun output(uri: Uri) = (resolver.openOutputStream(uri,"w") ?: error("Không ghi được tệp")).buffered(131072)
-
-    fun run(files: List<Uri>, tree: Uri, format: String?, password: CharArray,
-            binary: File, cache: File, stopped: () -> Boolean, report: (String) -> Unit): String {
-        val parent = Docs.buildDocumentUriUsingTree(tree,Docs.getTreeDocumentId(tree))
-        val engine = ZipCore(binary,stopped)
-        val work = java.nio.file.Files.createTempDirectory(cache.toPath(),"hdzip-").toFile()
-        var done = 0L
-        var last = -1L
-        fun copy(source: InputStream, dest: OutputStream, importing: Boolean) {
-            val buf=ByteArray(131072)
-            while (true) {
-                engine.check()
-                val n=source.read(buf)
-                if (n<0) return
-                done+=n
-                if (importing) require(done <= ZipCore.MAX_BYTES) { "Nguồn vượt 16 GiB" }
-                if (last!=done/1048576) {
-                    last=done/1048576
-                    if (importing) require(work.usableSpace > ZipCore.RESERVE) { "Thiếu bộ nhớ trong" }
-                    report((if (importing) "Đang đọc" else "Đang lưu") + " · $last MiB")
-                }
-                dest.write(buf,0,n)
-            }
+    private fun stage(title:String,bytes:Long?=null) {
+        phase=title
+        size=bytes
+        start=SystemClock.elapsedRealtime()
+        last=0
+        report(title,0,bytes,0)
+        engine.onRead={}
+        engine.percent={}
+    }
+    private fun progress(done:Long) {
+        engine.check()
+        val now=SystemClock.elapsedRealtime()
+        if(now-last>=180) { report(phase,done,size,now-start); last=now }
+    }
+    private fun engineProgress(total:Long?) {
+        engine.percent={p-> if(total!=null) progress((total/100)*p) }
+    }
+    private fun space(file:File,need:Long=0) {
+        val available=file.usableSpace
+        require(available>ZipCore.RESERVE && need<=available-ZipCore.RESERVE) {
+            "Thiếu bộ nhớ trong cho dữ liệu tạm. Hãy giải phóng dung lượng rồi thử lại."
         }
-        fun create(at: Uri, mime: String, label: String): Uri =
-            Docs.createDocument(resolver,at,mime,label) ?: error("Không tạo được $label")
-        fun export(file: File, uri: Uri) {
-            engine.check()
-            if (file.isDirectory) {
-                for (f in file.listFiles() ?: error("Không đọc được dữ liệu đã giải nén")) {
-                    engine.check()
-                    val type=if(f.isDirectory) Docs.Document.MIME_TYPE_DIR else "application/octet-stream"
-                    export(f,create(uri,type,f.name))
-                }
-            } else file.inputStream().use { src -> output(uri).use { copy(src,it,false) } }
-        }
+    }
+    private fun temp()=Files.createTempDirectory(cache.toPath(),"hdzip-").toFile()
+    private fun input(uri:Uri)=resolver.openInputStream(uri) ?: error("Không đọc được tệp nguồn")
+    private fun output(uri:Uri, expected:Long?=null):OutputStream {
+        val fd=resolver.openFileDescriptor(uri,"w") ?: error("Không ghi được tệp")
+        val out=ParcelFileDescriptor.AutoCloseOutputStream(fd)
         try {
-            require(files.size in 1..10000) { "Chọn từ 1 đến 10.000 tệp" }
-            val dir=File(work,"input")
-            check(dir.mkdir())
-            val seen=mutableSetOf<String>()
-            for (uri in files) {
-                val label=if (format==null) "archive" else ZipCore.safeName(name(uri))
-                require(seen.add(label.lowercase())) { "Trùng tên tệp nguồn" }
-                input(uri).use { src -> File(dir,label).outputStream().use { copy(src,it,true) } }
+            val local=runCatching { OsConstants.S_ISREG(Os.fstat(out.fd).st_mode) }.getOrDefault(false)
+            fun verify(min:Long) {
+                if(!local) return
+                val stats=runCatching { Os.fstatvfs(out.fd) }.getOrNull() ?: return
+                if(stats.f_blocks>0 && stats.f_frsize>0)
+                    require(stats.f_bavail.toDouble()*stats.f_frsize >= min.toDouble()+16*1024*1024) {
+                        "Thư mục lưu không đủ dung lượng trống"
+                    }
             }
-            val id="HDZip-"+UUID.randomUUID().toString().take(8)
-            val result=File(work,if(format==null) id else "$id.$format")
-            report(if(format==null) "7-Zip đang giải nén…" else "Đang nén ${format.uppercase()}…")
-            if(format==null) engine.unpack(File(dir,"archive"),result,password)
-            else engine.pack(dir,result,format,password)
+            verify(expected ?: 0)
+            return object:BufferedOutputStream(out,262144) {
+                var since=0L
+                override fun write(b:ByteArray,off:Int,len:Int) {
+                    since+=len
+                    if(since>=8L*1024*1024) { verify(len.toLong()); since=0 }
+                    super.write(b,off,len)
+                }
+            }
+        } catch(e:Exception) { out.close(); throw e }
+    }
+    fun info(uri:Uri):InputDoc=resolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE),
+        null,null,null)?.use { c ->
+        if(!c.moveToFirst()) null else InputDoc(uri,ZipCore.safeName(c.getString(0)),
+            if(c.isNull(1)) null else c.getLong(1).takeIf { it>=0 })
+    } ?: error("Không đọc được thông tin tệp")
+    private fun children(parent:Uri, visit:(String,Uri,Boolean,Long?)->Unit) {
+        val list=Docs.buildChildDocumentsUriUsingTree(parent,Docs.getDocumentId(parent))
+        val d=arrayOf(Docs.Document.COLUMN_DOCUMENT_ID,Docs.Document.COLUMN_DISPLAY_NAME,
+            Docs.Document.COLUMN_MIME_TYPE,Docs.Document.COLUMN_SIZE)
+        resolver.query(list,d,null,null,null)?.use { c->
+            while(c.moveToNext()) {
+                engine.check()
+                visit(c.getString(1),Docs.buildDocumentUriUsingTree(parent,c.getString(0)),c.getString(2)==DIR,
+                    if(c.isNull(3)) null else c.getLong(3).takeIf { it>=0 })
+            }
+        } ?: error("Không thể đọc thư mục đã chọn")
+    }
+    private fun scan(tree:Uri):List<InputDoc> {
+        val docs=ArrayList<InputDoc>()
+        val folders=hashSetOf<Uri>()
+        fun visit(uri:Uri,path:String) {
+            require(folders.add(uri)) { "Thư mục lặp" }
+            docs.add(InputDoc(uri,ZipCore.safePath(path),0L,true))
+            val sub=mutableListOf<Pair<Uri,String>>()
+            children(uri) { name,child,isDir,length ->
+                val p=path+"/"+ZipCore.safeName(name)
+                require(docs.size+sub.size<ZipCore.MAX_ITEMS) { "Quá nhiều mục" }
+                if(isDir) sub.add(child to p) else docs.add(InputDoc(child,ZipCore.safePath(p),length))
+            }
+            sub.forEach { visit(it.first,it.second) }
+        }
+        val root=folderUri(tree)
+        visit(root,info(root).path)
+        return docs
+    }
+    // Use a real readable shared file only when it is the same file as the SAF grant.
+    private fun readable(doc:InputDoc):File?=runCatching {
+        resolver.openFileDescriptor(doc.uri,"r")?.use { p ->
+            val path=Os.readlink("/proc/self/fd/${p.fd}")
+            if(!path.startsWith("/storage/")) return@use null
+            val f=File(path).canonicalFile
+            if(!f.path.startsWith("/storage/") || !f.isFile || !f.canRead()) return@use null
+            val a=Os.fstat(p.fileDescriptor)
+            val b=Os.stat(f.path)
+            f.takeIf { a.st_dev==b.st_dev && a.st_ino==b.st_ino }
+        }
+    }.getOrNull()
+
+    private fun copy(src:InputStream,dst:OutputStream,base:Long=0,temporary:Boolean=false):Long {
+        val buf=ByteArray(262144)
+        var count=0L
+        while(true) {
             engine.check()
-            done=0L
-            last=-1L
-            val mime=when(format) {
+            val n=src.read(buf)
+            if(n<0) break
+            if(temporary && count%(8L*1024*1024)<buf.size) space(cache)
+            dst.write(buf,0,n)
+            count+=n
+            progress(base+count)
+        }
+        return count
+    }
+    private fun importDoc(doc:InputDoc,to:File,base:Long=0):Long {
+        val count=input(doc.uri).use { src->to.outputStream().use { copy(src,it,base,true) } }
+        require(doc.bytes==null || count==doc.bytes) { "Tệp nguồn đã thay đổi hoặc đọc chưa đủ" }
+        return count
+    }
+    private fun newFile(parent:Uri,mime:String,name:String):Uri =
+        Docs.createDocument(resolver,parent,mime,ZipCore.safeName(name)) ?: error("Không tạo được $name")
+
+    fun conflict(tree:Uri,name:String):Uri? {
+        var found:Uri?=null
+        children(folderUri(tree)) { n,u,d,_ -> if(!d && n==name) found=u }
+        return found
+    }
+    // Commit a replacement only after the independently named new file is complete.
+    private fun replace(parent:Uri,old:Uri,actual:String,target:String):String {
+        val fresh=conflict(parent,actual) ?: return actual
+        if(fresh==old || conflict(parent,target)!=old) return actual
+        val save="HDZip-backup-"+java.util.UUID.randomUUID().toString()
+        val backup=runCatching { Docs.renameDocument(resolver,old,save) }.getOrNull()
+            ?: return "$actual (nơi lưu không cho thay thế)"
+        val new=runCatching { Docs.renameDocument(resolver,fresh,target) }.getOrNull()
+        if(new==null) {
+            val restored=runCatching { Docs.renameDocument(resolver,backup,target) }.getOrNull()
+            return if(restored!=null) "$actual (đã giữ bản gốc)" else "$actual · Bản gốc ở $save"
+        }
+        val label=runCatching { info(new).path }.getOrDefault(target)
+        if(backup==new || !runCatching { Docs.deleteDocument(resolver,backup) }.getOrDefault(false))
+            return "$label · Còn bản sao $save"
+        return label
+    }
+    private fun unique(parent:Uri,base:String,suffix:String):String {
+        val names=hashSetOf<String>()
+        children(parent) { n,_,_,_->names.add(n.lowercase()) }
+        var n=1
+        var name=base+suffix
+        while(name.lowercase() in names) name="$base (${n++})$suffix"
+        return ZipCore.safeName(name)
+    }
+    private fun publish(parent:Uri,mime:String,name:String,write:(Uri)->Unit):String {
+        engine.check()
+        val doc=newFile(parent,mime,name)
+        try {
+            write(doc)
+            engine.check()
+            return runCatching { info(doc).path }.getOrDefault(name)
+        } catch(e:Exception) {
+            if(!runCatching { Docs.deleteDocument(resolver,doc) }.getOrDefault(false))
+                throw IOException("Không thể dọn kết quả dở dang. Hãy kiểm tra $name.",e)
+            throw e
+        }
+    }
+    fun pack(files:List<Uri>,folder:Uri?,tree:Uri,base:String,opt:Options,pass:CharArray,overwrite:Uri?=null):String {
+        stage("Kiểm tra nguồn")
+        val docs=if(folder!=null) scan(folder) else files.map { info(it) }
+        require(docs.isNotEmpty() && docs.size<=ZipCore.MAX_ITEMS) { "Chọn từ 1 đến 100.000 mục" }
+        require(docs.map { it.path.lowercase() }.toSet().size==docs.size) { "Có hai mục trùng tên" }
+        if(overwrite!=null) require(docs.none {
+            it.uri.authority==overwrite.authority && Docs.getDocumentId(it.uri)==Docs.getDocumentId(overwrite)
+        }) { "Hãy chọn tên khác để giữ nguyên tệp nguồn" }
+        val single=docs.singleOrNull()?.takeUnless { it.folder }
+        require(!opt.raw || single!=null) { "Chọn TAR.GZ, TAR.BZ2 hoặc TAR.XZ cho nhiều tệp và thư mục" }
+        val direct=single!=null && pass.isEmpty() && opt.format!="tar" && !opt.compound
+        val total=if(docs.any { it.bytes==null }) null else docs.fold(0L) { s,d -> Math.addExact(s,d.bytes!!) }
+        val parent=folderUri(tree)
+        val name=unique(parent,ZipCore.safeName(base),".${opt.format}")
+        val dir=temp()
+        try {
+            val incoming=File(dir,"src").apply { check(mkdir()) }
+            val result=File(dir,"output").apply { check(mkdir()) }.resolve(name)
+            val scratch=(if(direct) 0 else 1)+(if(opt.compound) 1 else 0)+(if(opt.writableStream) 0 else 1)
+            if(scratch>0) space(cache,Math.multiplyExact(total ?: 0L,scratch.toLong()))
+            if(!direct) {
+                stage("Chuẩn bị tệp",total)
+                var done=0L
+                for(doc in docs) {
+                    engine.check()
+                    val f=File(incoming,doc.path)
+                    if(doc.folder) check(f.mkdirs() || f.isDirectory)
+                    else done+=importDoc(doc,f,done)
+                }
+            }
+            engine.watch={ if(scratch>0) space(cache) }
+            fun encode(os:OutputStream?) {
+                stage("Nén ${opt.format.uppercase()}",total)
+                if(direct) {
+                    var read=0L
+                    engine.onRead={ read=it; progress(it) }
+                    input(single!!.uri).use { src -> engine.create(incoming,result,opt,pass,single.path to src,os) }
+                    require(total==null || read==total) { "Đọc tệp nguồn chưa đầy đủ" }
+                } else {
+                    if(!opt.compound) engineProgress(total)
+                    engine.create(incoming,result,opt,pass,dest=os)
+                }
+            }
+            if(!opt.writableStream) encode(null)
+            val type=when(opt.format) {
                 "zip" -> "application/zip"
                 "7z" -> "application/x-7z-compressed"
-                else -> Docs.Document.MIME_TYPE_DIR
+                "tar" -> "application/x-tar"
+                else -> "application/octet-stream"
             }
-            val root=create(parent,mime,result.name)
-            try {
-                export(result,root)
-            } catch (e:Exception) {
-                if(!runCatching { Docs.deleteDocument(resolver,root) }.getOrDefault(false))
-                    throw IOException("Kiểm tra kết quả dở dang $id tại nơi lưu.",e)
-                throw e
+            val actual=publish(parent,type,name) { dest ->
+                output(dest,if(opt.writableStream) null else result.length()).use { os ->
+                    if(opt.writableStream) encode(os)
+                    else {
+                        stage("Lưu tệp nén",result.length())
+                        result.inputStream().use { copy(it,os) }
+                    }
+                }
             }
-            return runCatching { name(root) }.getOrDefault(result.name)
-        } finally {
-            java.nio.file.Files.walkFileTree(work.toPath(),object:java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
-                override fun visitFile(file:java.nio.file.Path,attrs:java.nio.file.attribute.BasicFileAttributes):java.nio.file.FileVisitResult {
-                    file.toFile().delete()
-                    return java.nio.file.FileVisitResult.CONTINUE
+            return if(overwrite==null) actual else replace(parent,overwrite,actual,base+"."+opt.format)
+        } finally { remove(dir) }
+    }
+
+    fun open(uri:Uri,pass:CharArray):Opened {
+        val doc=info(uri)
+        val dir=temp()
+        try {
+            var archive=readable(doc) ?: File(dir,"source").apply {
+                check(mkdir())
+            }.resolve(doc.path).also {
+                space(cache,doc.bytes ?: 0)
+                stage("Đọc tệp nén",doc.bytes)
+                importDoc(doc,it)
+            }
+            stage("Đọc danh sách")
+            var entries=engine.list(archive,pass,dir)
+            if(listOf(".tar.gz",".tar.bz2",".tar.xz",".tgz",".tbz2",".txz").any { doc.path.endsWith(it,true) }) {
+                val inner=entries.single()
+                val tar=File(dir,"inside.tar")
+                space(cache)
+                stage("Mở lớp TAR")
+                engine.watch={ space(cache) }
+                engine.onRead={ progress(it) }
+                tar.outputStream().use { engine.read(archive,inner.copy(size=null,stream=true),it,pass,dir) }
+                if(archive.parentFile?.parentFile==dir) archive.delete()
+                archive=tar
+                entries=engine.list(tar,pass,dir)
+            }
+            return Opened(dir,archive,entries)
+        } catch(e:Exception) { remove(dir); throw e }
+    }
+
+    fun extract(view:Opened,entries:List<Member>,tree:Uri,base:String,pass:CharArray):String {
+        require(entries.isNotEmpty()) { "Chưa chọn mục nào" }
+        val parent=folderUri(tree)
+        val name=unique(parent,ZipCore.safeName(base),"")
+        val files=entries.filterNot { it.folder }
+        val total=ZipCore.total(entries)
+        val work=temp()
+        try {
+            // Avoid repeated decoding of the same solid block for large selections.
+            val batch=files.size>8 && (total==null || total<cache.usableSpace-ZipCore.RESERVE)
+            val unpacked=File(work,"out")
+            if(batch) {
+                space(cache,total ?: 0)
+                engine.watch={ space(cache) }
+                stage("Giải nén",total)
+                engineProgress(total)
+                engine.unpack(view.archive,unpacked,pass,entries)
+            }
+            stage(if(batch) "Lưu kết quả" else "Giải nén trực tiếp",total)
+            engine.percent={}
+            return publish(parent,DIR,name) { root ->
+                val dirs=hashMapOf("" to root)
+                var done=0L
+                for(entry in entries) {
+                    engine.check()
+                    val parts=ZipCore.safePath(entry.path).split('/')
+                    var at=root
+                    var key=""
+                    for(part in if(entry.folder) parts else parts.dropLast(1)) {
+                        key+="/$part"
+                        at=dirs.getOrPut(key) { newFile(at,DIR,part) }
+                    }
+                    if(entry.folder) continue
+                    val uri=newFile(at,"application/octet-stream",parts.last())
+                    output(uri,entry.size).use { os ->
+                        if(batch) {
+                            val f=File(unpacked,entry.path)
+                            require(f.isFile && (entry.size==null || f.length()==entry.size)) { "Tệp giải nén không khớp" }
+                            done+=f.inputStream().use { copy(it,os,done) }
+                            f.delete()
+                        } else {
+                            var current=0L
+                            engine.onRead={ current=it; progress(done+it) }
+                            engine.read(view.archive,entry,os,pass,work)
+                            done+=current
+                        }
+                    }
                 }
-                override fun postVisitDirectory(dir:java.nio.file.Path,ex:IOException?):java.nio.file.FileVisitResult {
-                    dir.toFile().delete()
-                    return java.nio.file.FileVisitResult.CONTINUE
-                }
-            })
-        }
+            }
+        } finally { remove(work) }
     }
 }

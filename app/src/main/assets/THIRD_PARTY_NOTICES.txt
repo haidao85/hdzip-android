@@ -1,4 +1,4 @@
-7-Zip 26.06 (C) Igor Pavlov — LGPL 2.1+ with unRAR restriction. See License.txt, copying.txt and unRarLicense.txt. Unmodified source https://github.com/ip7z/7zip/releases/download/26.06/7z2606-src.tar.xz
+7-Zip 26.06 (C) Igor Pavlov — LGPL 2.1+ with unRAR restriction. See License.txt, copying.txt and unRarLicense.txt. HDZip 2026-12-24 modifies stdin file attributes in Update.cpp. Patch and build instructions https://github.com/haidao85/hdzip-android/blob/main/scripts/build-7zip.sh. Original source https://github.com/ip7z/7zip/releases/download/26.06/7z2606-src.tar.xz
 Kotlin standard library — JetBrains, https://github.com/JetBrains/kotlin
 
                                  Apache License
