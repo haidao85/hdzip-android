@@ -1,11 +1,14 @@
-# HDZip Android 0.3.1 Beta
+# HDZip Android 0.4.0 Beta
 
-Ứng dụng Android 8 trở lên cho CPU ARM64. HDZip dùng 7-Zip 26.06 C++ và bộ chọn tài liệu của Android. Không yêu cầu quyền Internet hoặc quyền quản lý toàn bộ tệp.
+Trình duyệt tệp và kho nén cho Android 8 trở lên, CPU ARM64. HDZip dùng 7-Zip 26.06 C++ và bộ chọn tài liệu của Android. Không yêu cầu quyền Internet hoặc quyền quản lý toàn bộ tệp.
 
-## Nén
-1. Chọn **Nén** → **Chọn tệp** hoặc **Chọn thư mục**. Khi nén thư mục, HDZip giữ tên thư mục gốc và cấu trúc bên trong.
-2. Chọn định dạng, mức nén, số luồng và sửa tên nếu cần. Đuôi mở rộng hiển thị riêng. Khi trùng tên tệp, có thể đánh số, đổi tên hoặc xác nhận thay thế. Nếu nơi lưu không cho đổi tên, HDZip có thể giữ cả hai bản.
-3. Chọn nơi lưu và giữ ứng dụng mở. Tốc độ, phần trăm và thời gian dự kiến được tính riêng cho từng bước khi có đủ số liệu.
+## Sử dụng
+
+- Lần đầu, chọn một thư mục để duyệt. HDZip ghi nhớ thư mục được cấp quyền. Dùng menu để chuyển thư mục, mở tệp từ nơi khác hoặc nén thư mục. Nếu Android không cho chọn cả thư mục Download, hãy chọn thư mục con hoặc dùng Mở tệp nén.
+- Chạm tên để mở thư mục hoặc xem kho nén. Chạm biểu tượng hoặc nhấn giữ để chọn nhiều mục trong cùng thư mục. Dùng kính lúp để tìm trong thư mục hiện tại. Có thể sắp xếp theo tên, thời gian hoặc dung lượng.
+- Chọn các mục rồi nhấn Nén, hoặc dùng menu ⋮ của từng mục. Hộp thoại cho phép đặt tên, nơi lưu, định dạng, mức nén, mật khẩu và số luồng. Dấu + cho phép tạo thư mục hoặc chọn nguồn nén.
+- Trong kho nén, chọn một hoặc nhiều mục rồi nhấn Giải nén. Không chọn mục nào để giải nén toàn bộ kho. Mặc định lưu ở thư mục đang duyệt. Khi mở tệp bên ngoài mà chưa chọn thư mục, kết quả một tệp vào Tải xuống trên Android 10 trở lên.
+- Giữ ứng dụng mở trong lúc xử lý. Tốc độ và thời gian còn lại là ước tính theo từng giai đoạn.
 
 | Định dạng | Nguồn | Mật khẩu |
 | --- | --- | --- |
@@ -15,13 +18,6 @@
 | GZ, BZ2, XZ | Một tệp | Không |
 
 Với một video MP4 hoặc tệp đã nén, ZIP và 7Z mặc định chọn Store. Mức này chỉ đóng gói. Tự động chọn tối đa 4 luồng hoặc đặt thủ công 1, 2, 4, 6, 8. Một số codec dùng ít luồng hơn mức cho phép. TAR chỉ đóng gói.
-
-## Duyệt và giải nén
-
-**Giải nén thông minh.** Nếu chỉ có một tệp, ứng dụng lưu thẳng tệp và giữ tên gốc. Trên Android 10 trở lên, mặc định là Tải xuống. Nếu có một thư mục gốc, ứng dụng giữ đúng thư mục đó. Nếu có nhiều mục ở cấp gốc, ứng dụng gom chúng vào thư mục theo tên kho. Bật **Tạo thư mục riêng** để đặt tên và luôn tạo thư mục bọc ngoài. Nơi lưu đã chọn được nhớ trong phiên làm việc và có thể đổi bất cứ lúc nào.
-
-
-Chọn tệp nén rồi chọn **Duyệt nội dung**. Chạm tên thư mục để mở, chạm ô vuông để chọn. **Bỏ chọn** và **Tất cả** áp dụng cho toàn bộ kho. Chọn **Xong** rồi chọn nơi lưu. Để giải nén toàn bộ có thể bỏ qua nút duyệt. RAR chỉ hỗ trợ đọc. Chưa hỗ trợ bộ tệp chia nhiều phần và mở tùy ý tệp nén lồng nhau.
 
 ## Dung lượng và giới hạn
 

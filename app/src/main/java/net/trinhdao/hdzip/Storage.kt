@@ -40,7 +40,8 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
                 })
             }
         }
-        fun folderUri(tree:Uri):Uri=Docs.buildDocumentUriUsingTree(tree,Docs.getTreeDocumentId(tree))
+        fun folderUri(tree:Uri):Uri=if(tree.pathSegments.size>=4 && tree.pathSegments[2]=="document") tree
+            else Docs.buildDocumentUriUsingTree(tree,Docs.getTreeDocumentId(tree))
     }
 
     private fun stage(title:String,bytes:Long?=null) {
@@ -97,18 +98,27 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
         if(!c.moveToFirst()) null else InputDoc(uri,ZipCore.safeName(c.getString(0)),
             if(c.isNull(1)) null else c.getLong(1).takeIf { it>=0 })
     } ?: error("Không đọc được thông tin tệp")
-    private fun children(parent:Uri, visit:(String,Uri,Boolean,Long?)->Unit) {
+    private fun children(parent:Uri, visit:(String,Uri,Boolean,Long?,Long)->Unit) {
         val list=Docs.buildChildDocumentsUriUsingTree(parent,Docs.getDocumentId(parent))
         val d=arrayOf(Docs.Document.COLUMN_DOCUMENT_ID,Docs.Document.COLUMN_DISPLAY_NAME,
-            Docs.Document.COLUMN_MIME_TYPE,Docs.Document.COLUMN_SIZE)
+            Docs.Document.COLUMN_MIME_TYPE,Docs.Document.COLUMN_SIZE,Docs.Document.COLUMN_LAST_MODIFIED)
         resolver.query(list,d,null,null,null)?.use { c->
             while(c.moveToNext()) {
                 engine.check()
                 visit(c.getString(1),Docs.buildDocumentUriUsingTree(parent,c.getString(0)),c.getString(2)==DIR,
-                    if(c.isNull(3)) null else c.getLong(3).takeIf { it>=0 })
+                    if(c.isNull(3)) null else c.getLong(3).takeIf { it>=0 },c.getLong(4))
             }
         } ?: error("Không thể đọc thư mục đã chọn")
     }
+    fun browse(parent:Uri):List<Pair<InputDoc,Long>> {
+        val result=ArrayList<Pair<InputDoc,Long>>()
+        children(parent) { name,uri,folder,size,time ->
+            result.add(InputDoc(uri,name,size,folder) to time)
+        }
+        return result
+    }
+    fun mkdir(parent:Uri,label:String)=newFile(parent,DIR,label)
+
     private fun scan(tree:Uri):List<InputDoc> {
         val docs=ArrayList<InputDoc>()
         val folders=hashSetOf<Uri>()
@@ -116,7 +126,7 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
             require(folders.add(uri)) { "Thư mục lặp" }
             docs.add(InputDoc(uri,ZipCore.safePath(path),0L,true))
             val sub=mutableListOf<Pair<Uri,String>>()
-            children(uri) { name,child,isDir,length ->
+            children(uri) { name,child,isDir,length,_ ->
                 val p=path+"/"+ZipCore.safeName(name)
                 require(docs.size+sub.size<ZipCore.MAX_ITEMS) { "Quá nhiều mục" }
                 if(isDir) sub.add(child to p) else docs.add(InputDoc(child,ZipCore.safePath(p),length))
@@ -164,7 +174,7 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
 
     fun conflict(tree:Uri,name:String):Uri? {
         var found:Uri?=null
-        children(folderUri(tree)) { n,u,d,_ -> if(!d && n==name) found=u }
+        children(folderUri(tree)) { n,u,d,_,_ -> if(!d && n==name) found=u }
         return found
     }
     // Commit a replacement only after the independently named new file is complete.
@@ -186,7 +196,7 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
     }
     private fun unique(parent:Uri,base:String,suffix:String):String {
         val names=hashSetOf<String>()
-        children(parent) { n,_,_,_->names.add(n.lowercase()) }
+        children(parent) { n,_,_,_,_->names.add(n.lowercase()) }
         var n=1
         var name=base+suffix
         while(name.lowercase() in names) name="$base (${n++})$suffix"
@@ -205,9 +215,14 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
             throw e
         }
     }
-    fun pack(files:List<Uri>,folder:Uri?,tree:Uri,base:String,opt:Options,pass:CharArray,overwrite:Uri?=null):String {
+    fun pack(sources:List<InputDoc>,tree:Uri,base:String,opt:Options,pass:CharArray,overwrite:Uri?=null):String {
         stage("Kiểm tra nguồn")
-        val docs=if(folder!=null) scan(folder) else files.map { info(it) }
+        val docs=ArrayList<InputDoc>()
+        for(source in sources) {
+            ZipCore.safeName(source.path)
+            if(source.folder) docs.addAll(scan(source.uri)) else docs.add(info(source.uri))
+            require(docs.size<=ZipCore.MAX_ITEMS) { "Quá nhiều mục" }
+        }
         require(docs.isNotEmpty() && docs.size<=ZipCore.MAX_ITEMS) { "Chọn từ 1 đến 100.000 mục" }
         require(docs.map { it.path.lowercase() }.toSet().size==docs.size) { "Có hai mục trùng tên" }
         if(overwrite!=null) require(docs.none {
