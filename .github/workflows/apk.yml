@@ -1,13 +1,10 @@
 name: HDZip APK
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
 permissions:
   contents: read
 jobs:
   apk:
-    if: github.event_name == 'workflow_dispatch' || github.event.before == 'f7ab9838cc10bee207aea4597ed8905010bb8133'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
