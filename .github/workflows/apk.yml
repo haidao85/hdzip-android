@@ -1,11 +1,14 @@
 name: HDZip APK
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
 permissions:
   contents: read
 jobs:
   apk:
-    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.event.before == '3f2b97d7f19e84d3668cb7fd3ec8c761ec4207f3'
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -18,11 +21,27 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
+      - name: Compile Android ARM64 and Linux test engines
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          if [ ! -d "$ANDROID_NDK_HOME" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          fi
+          bash scripts/build-7zip.sh
+          dir="$PWD/app/build/engine/CPP/7zip/Bundles/Alone2"
+          make -C "$dir" -j4 -f makefile.gcc CFLAGS_WARN_WALL=-Wall
+          echo "HDZIP_TEST_ENGINE=$dir/_o/7zz" >> "$GITHUB_ENV"
       - run: gradle testDebugUnitTest assembleDebug
-      - run: cp app/build/outputs/apk/debug/app-debug.apk HDZip-debug.apk
+      - name: Verify APK and native payload
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk HDZip-0.2.0-arm64.apk
+          apk=HDZip-0.2.0-arm64.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
+          unzip -p "$apk" lib/arm64-v8a/lib7zz.so | cmp - app/src/main/jniLibs/arm64-v8a/lib7zz.so
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump xmltree "$apk" AndroidManifest.xml | grep extractNativeLibs
       - uses: actions/upload-artifact@v4
         with:
-          name: HDZip-debug
-          path: HDZip-debug.apk
-          retention-days: 3
+          name: HDZip-0.2.0-arm64
+          path: HDZip-0.2.0-arm64.apk
+          retention-days: 7
           if-no-files-found: error

@@ -1,4 +1,4 @@
-Zip4j 2.11.5 — Srikanth Reddy Lingala, https://github.com/srikanth-lingala/zip4j
+7-Zip 26.06 (C) Igor Pavlov — LGPL 2.1+ with unRAR restriction. See License.txt, copying.txt and unRarLicense.txt. Unmodified source https://github.com/ip7z/7zip/releases/download/26.06/7z2606-src.tar.xz
 Kotlin standard library — JetBrains, https://github.com/JetBrains/kotlin
 
                                  Apache License

@@ -6,3 +6,7 @@ local.properties
 *.jks
 *.keystore
 *.apk
+app/src/main/jniLibs/
+app/src/main/assets/License.txt
+app/src/main/assets/copying.txt
+app/src/main/assets/unRarLicense.txt

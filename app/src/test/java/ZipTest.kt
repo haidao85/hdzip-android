@@ -1,70 +1,70 @@
 package net.trinhdao.hdzip
+
 import org.junit.Test
 import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 import java.io.*
+import java.nio.file.Files
 
 class ZipTest {
-    private val data = ByteArray(524289) { (it % 251).toByte() }
-    private fun packed(p: String): ByteArray {
-        val output = ByteArrayOutputStream()
-        ZipCore.pack(output,p.toCharArray(),listOf("Đà Nẵng.txt" to { data.inputStream() }, "empty" to { byteArrayOf().inputStream() })) {}
-        return output.toByteArray()
-    }
-    private fun roundTrip(p: String) {
-        val out = mutableMapOf<String,ByteArrayOutputStream>()
-        ZipCore.unpack(packed(p).inputStream(),p.toCharArray(),{}) { path,_ ->
-            ByteArrayOutputStream().also { out[path.single()] = it }
-        }
-        assertArrayEquals(data,out.getValue("Đà Nẵng.txt").toByteArray())
-        assertEquals(0,out.getValue("empty").size())
-    }
-    @Test fun plain() = roundTrip("")
-    @Test fun aes() = roundTrip("hdzip-test")
-    @Test fun wrongPassword() {
-        assertThrows(IOException::class.java) {
-            ZipCore.unpack(packed("test").inputStream(),"oops".toCharArray(),{}) { _,_ -> ByteArrayOutputStream() }
-        }
-    }
-    @Test fun unsafeNames() {
-        for (name in listOf("../a","x/../../b","/etc","c:/test","a\\..\\x","a//b")) {
-            assertThrows(IllegalArgumentException::class.java) { ZipCore.parts(name) }
-        }
-    }
-    @Test fun nested() = assertEquals(listOf("a","b"), ZipCore.parts("a/b/"))
-    @Test fun readWithJava() {
-        java.util.zip.ZipInputStream(packed("").inputStream()).use {
-            assertEquals("Đà Nẵng.txt",it.nextEntry.name)
-            assertArrayEquals(data,it.readBytes())
-        }
-    }
-    @Test fun extractFromJava() {
-        val b=ByteArrayOutputStream()
-        java.util.zip.ZipOutputStream(b).use {
-            it.putNextEntry(java.util.zip.ZipEntry("ảnh/"))
-            it.closeEntry()
-            it.putNextEntry(java.util.zip.ZipEntry("ảnh/a.bin"))
-            it.write(data)
-            it.closeEntry()
-        }
-        val result=ByteArrayOutputStream()
-        ZipCore.unpack(b.toByteArray().inputStream(),charArrayOf(),{}) { path,folder ->
-            if (folder) null else {
-                assertEquals(listOf("ảnh","a.bin"),path)
-                result
+    @get:Rule val tmp = TemporaryFolder()
+    private val engine = ZipCore(File(requireNotNull(System.getenv("HDZIP_TEST_ENGINE")))) { false }
+    private val payload = ByteArray(524289) { (it % 251).toByte() }
+
+    private fun roundTrip(format: String, password: String) {
+        val src = tmp.newFolder("in")
+        val archive = File(tmp.root,"test.$format")
+        val out = File(tmp.root,"out")
+        File(src,"Đà Nẵng.mp4").writeBytes(payload)
+        File(src,"trống").createNewFile()
+        File(src,"a").mkdir()
+        File(src,"a/1.txt").writeText("abc")
+        engine.pack(src,archive,format,password.toCharArray())
+        if (password.isNotEmpty()) {
+            assertThrows(IOException::class.java) {
+                engine.unpack(archive,File(tmp.root,"bad"),"wrong".toCharArray())
             }
         }
-        assertArrayEquals(data,result.toByteArray())
-    }
-    @Test fun rejectRandomFile() {
-        assertThrows(Exception::class.java) {
-            ZipCore.unpack(data.inputStream(),charArrayOf(),{}) { _,_ -> ByteArrayOutputStream() }
+        engine.unpack(archive,out,password.toCharArray())
+        assertArrayEquals(payload,File(out,"Đà Nẵng.mp4").readBytes())
+        assertTrue(File(out,"trống").isFile)
+        assertEquals("abc",File(out,"a/1.txt").readText())
+        if (format == "zip" && password.isEmpty()) java.util.zip.ZipFile(archive).use {
+            assertArrayEquals(payload,it.getInputStream(it.getEntry("Đà Nẵng.mp4")).readBytes())
         }
     }
-    @Test fun cancelDuringWrite() {
+    @Test fun zip() = roundTrip("zip","")
+    @Test fun seven() = roundTrip("7z","")
+    @Test fun encryptedZip() = roundTrip("zip","Viet nam 123")
+    @Test fun encryptedSeven() = roundTrip("7z","Việt nam 123")
+    @Test fun rejectBadNames() {
+        for (name in listOf("../x","..",".","a/b","a\\b","a\n")) {
+            assertThrows(IllegalArgumentException::class.java) { ZipCore.safeName(name) }
+        }
+    }
+    @Test fun rejectLinks() {
+        val folder=tmp.newFolder("check")
+        Files.createSymbolicLink(File(folder,"link").toPath(),tmp.root.toPath())
+        try { assertThrows(IllegalArgumentException::class.java) { engine.inspect(folder) } }
+        finally { File(folder,"link").delete() }
+    }
+    @Test fun rejectBrokenFile() {
+        val src=tmp.newFile("bad.zip")
+        src.writeBytes(payload)
+        assertThrows(IOException::class.java) { engine.unpack(src,File(tmp.root,"bad"),charArrayOf()) }
+    }
+    @Test fun cancel() {
         assertThrows(java.util.concurrent.CancellationException::class.java) {
-            ZipCore.unpack(packed("").inputStream(),charArrayOf(),{
-                if (it>0) throw java.util.concurrent.CancellationException()
-            }) { _,_ -> ByteArrayOutputStream() }
+            ZipCore(tmp.root) { true }.check()
         }
+    }
+    @Test fun storedRar() {
+        // RAR 4 fixture with a single stored a.txt containing HDZip.
+        val rar=tmp.newFile("test.rar")
+        rar.writeBytes(java.util.Base64.getDecoder().decode("UmFyIRoHAM+QcwAADQAAAAAAAABPj3QAgCUABQAAAAUAAAACSyHGPwAAAAAUMAUAIAAAAGEudHh0SERaaXAEsHsAAAcA"))
+        val out=File(tmp.root,"rarout")
+        engine.unpack(rar,out,charArrayOf())
+        assertEquals("HDZip",File(out,"a.txt").readText())
     }
 }
