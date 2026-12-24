@@ -1,13 +1,10 @@
 name: HDZip APK
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
 permissions:
   contents: read
 jobs:
   apk:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -50,28 +47,3 @@ jobs:
           path: HDZip-0.6.0-arm64.apk
           retention-days: 7
           if-no-files-found: error
-  publish:
-    if: github.event_name == 'push' && github.event.before == '6b357bbd0573317f70fa8eb811344cd63d0c40d4'
-    runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          run-id: 51621081118
-          github-token: ${{ github.token }}
-          artifact-ids: 17782102745
-          merge-multiple: true
-      - name: Publish 0.6.0 Beta
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          apk=HDZip-0.6.0-arm64.apk
-          echo "536958baaf856d58b15c7c134e0dc1eae13bdb10ccb04c0d950731b9b5237a58  $apk" | sha256sum -c -
-          zip -q HDZip-0.6.0-arm64.zip "$apk"
-          sha256sum "$apk" HDZip-0.6.0-arm64.zip > SHA256SUMS.txt
-          gh release create v0.6.0-beta "$apk" HDZip-0.6.0-arm64.zip SHA256SUMS.txt \
-            --repo "$GITHUB_REPOSITORY" --prerelease \
-            --title "HDZip 0.6.0 Beta · Android ARM64" \
-            --notes "Android 8+ ARM64. Tải APK trực tiếp hoặc giải nén bản ZIP. Mở kho từ ứng dụng khác, giải nén nhanh, chia sẻ để nén, xem kết quả và giới thiệu tác giả. Bản Beta dùng khóa thử nghiệm có thể khác bản cũ. Hãy sao lưu dữ liệu trước khi gỡ bản cũ nếu Android báo xung đột chữ ký. Giữ ứng dụng mở trong khi xử lý."
