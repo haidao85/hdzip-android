@@ -8,16 +8,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.11.1'
+      - uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1 # v4.4.4
       - name: Compile Android ARM64 and Linux test engines
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
@@ -26,24 +24,83 @@ jobs:
           fi
           bash scripts/build-7zip.sh
           dir="$PWD/app/build/engine/CPP/7zip/Bundles/Alone2"
-          make -C "$dir" -j4 -f makefile.gcc CFLAGS_WARN_WALL=-Wall
+          make -C "$dir" -j"$(nproc)" -f makefile.gcc CFLAGS_WARN_WALL=-Wall
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
           echo "HDZIP_TEST_ENGINE=$dir/_o/7zz" >> "$GITHUB_ENV"
-      - run: gradle testBetaUnitTest assembleBeta
-      - name: Verify APK and native payload
+      - name: Verify native binary hardening and 16 KB alignment
         run: |
-          cp app/build/outputs/apk/beta/app-beta.apk HDZip-0.6.0-arm64.apk
-          apk=HDZip-0.6.0-arm64.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
+          readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          so="app/src/main/jniLibs/arm64-v8a/lib7zz.so"
+          "$readelf" -h "$so" | grep -Eq 'Type:[[:space:]]+DYN'
+          "$readelf" -d "$so" | grep -Eq '\(BIND_NOW\)|FLAGS.*BIND_NOW|FLAGS_1.*\bNOW\b'
+          "$readelf" --dyn-syms "$so" | grep -q '__stack_chk_fail'
+          "$readelf" -lW "$so" | python3 -c '
+          import re, sys
+          has_relro = False
+          has_stack = False
+          loads = []
+          for line in sys.stdin:
+              s = line.strip()
+              if s.startswith("GNU_RELRO"):
+                  has_relro = True
+              elif s.startswith("GNU_STACK"):
+                  m = re.search(r"\b([RWE ]+)\s+0x[0-9a-fA-F]+$", s)
+                  assert m is not None, f"Cannot parse GNU_STACK line: {s}"
+                  assert "E" not in m.group(1), f"Executable GNU_STACK found: {s}"
+                  has_stack = True
+              elif s.startswith("LOAD"):
+                  align = int(s.split()[-1], 16)
+                  loads.append(align)
+                  assert align >= 0x4000, f"PT_LOAD align < 0x4000: {s}"
+          assert has_relro, "Missing GNU_RELRO"
+          assert has_stack, "Missing GNU_STACK"
+          assert loads, "Missing PT_LOAD segments"
+          print(f"ELF checks OK: RELRO={has_relro}, NX_STACK={has_stack}, LOAD_ALIGNS={[hex(a) for a in loads]}")
+          '
+      - name: Read app version name
+        run: |
+          version="$(sed -n "s/.*versionName[[:space:]]*['\"]\([^'\"]*\)['\"].*/\1/p" app/build.gradle | head -n 1)"
+          test -n "$version"
+          echo "HDZIP_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Prepare signing keystore
+        env:
+          HDZIP_KEYSTORE_BASE64: ${{ secrets.HDZIP_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$HDZIP_KEYSTORE_BASE64" || { echo "Missing secret HDZIP_KEYSTORE_BASE64" >&2; exit 1; }
+          ks="$RUNNER_TEMP/hdzip-release.jks"
+          printf '%s' "$HDZIP_KEYSTORE_BASE64" | base64 --decode > "$ks"
+          chmod 600 "$ks"
+          echo "HDZIP_KEYSTORE_PATH=$ks" >> "$GITHUB_ENV"
+      - name: Test and build signed Beta APK
+        env:
+          HDZIP_KEYSTORE_PASSWORD: ${{ secrets.HDZIP_KEYSTORE_PASSWORD }}
+          HDZIP_KEY_ALIAS: ${{ secrets.HDZIP_KEY_ALIAS }}
+          HDZIP_KEY_PASSWORD: ${{ secrets.HDZIP_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon testBetaUnitTest assembleBeta
+      - name: Verify APK alignment, signature, licenses, and manifest
+        run: |
+          apk="$RUNNER_TEMP/HDZip-${HDZIP_VERSION}-arm64.apk"
+          cp app/build/outputs/apk/beta/app-beta.apk "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$apk"
           unzip -p "$apk" lib/arm64-v8a/lib7zz.so | cmp - app/src/main/jniLibs/arm64-v8a/lib7zz.so
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump xmltree "$apk" AndroidManifest.xml > manifest.txt
-          for key in extractNativeLibs QuickExtract android.intent.action.VIEW android.intent.action.SEND_MULTIPLE application/zip application/x-7z-compressed application/vnd.rar; do
-            grep -F "$key" manifest.txt
+          for asset in assets/THIRD_PARTY_NOTICES.txt assets/License.txt assets/copying.txt assets/unRarLicense.txt; do
+            unzip -p "$apk" "$asset" > /dev/null
+            echo "Verified asset: $asset"
           done
-          if grep -Eq 'android:debuggable.*0xffffffff' manifest.txt; then exit 1; fi
+          manifest="$RUNNER_TEMP/manifest.txt"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump xmltree "$apk" AndroidManifest.xml > "$manifest"
+          for key in extractNativeLibs QuickExtract android.intent.action.VIEW android.intent.action.SEND_MULTIPLE application/zip application/x-7z-compressed application/vnd.rar; do
+            grep -F "$key" "$manifest"
+          done
+          if grep -Eq 'android:debuggable.*0xffffffff' "$manifest"; then exit 1; fi
           sha256sum "$apk"
-      - uses: actions/upload-artifact@v4
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/hdzip-release.jks" "$RUNNER_TEMP/manifest.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: HDZip-0.6.0-arm64
-          path: HDZip-0.6.0-arm64.apk
+          name: HDZip-${{ env.HDZIP_VERSION }}-arm64
+          path: ${{ runner.temp }}/HDZip-${{ env.HDZIP_VERSION }}-arm64.apk
           retention-days: 7
           if-no-files-found: error

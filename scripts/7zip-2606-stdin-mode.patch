@@ -1,0 +1,12 @@
+# HDZip, 2026-12-24: a SAF document sent over stdin represents a regular
+# file, not the FIFO carrying its bytes. Do not store pipe attributes.
+--- a/CPP/7zip/UI/Common/Update.cpp
++++ b/CPP/7zip/UI/Common/Update.cpp
+@@ -1360,6 +1360,7 @@
+     if (!di.SetAs_StdInFile())
+       return GetLastError_noZero_HRESULT();
+     di.Name = options.StdInFileName;
++    di.mode = 0100644; // HDZip: stream an ordinary file
+     // di.Attrib_IsDefined = false;
+     // NTime::GetCurUtc_FiTime(di.MTime);
+     // di.CTime = di.ATime = di.MTime;

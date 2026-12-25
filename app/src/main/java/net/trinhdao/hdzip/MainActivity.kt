@@ -511,7 +511,8 @@ class MainActivity : Activity() {
         val row=box()
         row.addView(ImageView(this).apply { setImageResource(applicationInfo.icon) },dp(54),dp(54))
         val details=box(true).apply { setPadding(dp(14),0,0,0) }
-        details.addView(text("HDZip ${BuildConfig.VERSION_NAME} Beta",18,ink,true))
+        val buildLabel=if(BuildConfig.BUILD_TYPE=="beta") " Beta" else ""
+        details.addView(text("HDZip ${BuildConfig.VERSION_NAME}$buildLabel",18,ink,true))
         details.addView(text("Build ${BuildConfig.VERSION_CODE} · ARM64",14,muted))
         row.fill(details);panel.addView(row,-1,dp(74))
         panel.addView(text("© 2026 Đảo Trịnh",16,ink,true).apply { gravity=Gravity.CENTER_VERTICAL },-1,dp(40))
