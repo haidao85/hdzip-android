@@ -65,4 +65,40 @@ class LocalFilesTest {
         assertEquals(600000L,src.length())
         assertTrue(dest.listFiles()!!.isEmpty())
     }
+    @Test fun caseOnlyRenameAndConflict() {
+        val dir=tmp.newFolder("pics")
+        val photo=fs.create(dir,"photo.jpg",false).apply { writeText("img") }
+        assertEquals(photo,fs.rename(photo,"photo.jpg"))
+        val renamed=fs.rename(photo,"Photo.jpg")
+        assertEquals("Photo.jpg",renamed.name)
+        assertEquals("img",renamed.readText())
+        assertTrue(dir.list()!!.toList()==listOf("Photo.jpg"))
+
+        val lower=fs.create(dir,"a.txt",false).apply { writeText("one") }
+        val upper=fs.create(dir,"A.txt",false).apply { writeText("two") }
+        if(lower.exists() && upper.exists()) {
+            assertThrows(IllegalArgumentException::class.java) { fs.rename(lower,"A.txt") }
+            assertEquals("one",lower.readText())
+            assertEquals("two",upper.readText())
+        }
+    }
+    @Test fun deleteAndDeleteAllPrecheckSymlinks() {
+        val goodDir=tmp.newFolder("good")
+        val goodFile=File(goodDir,"keep.txt").apply { writeText("keep") }
+        val badDir=tmp.newFolder("bad")
+        val sibling=File(badDir,"sibling.txt").apply { writeText("safe") }
+        val sub=File(badDir,"sub").apply { mkdir() }
+        val link=File(sub,"escape")
+        Files.createSymbolicLink(link.toPath(),goodDir.toPath())
+        try {
+            assertThrows(IllegalArgumentException::class.java) { fs.delete(badDir) }
+            assertTrue(sibling.exists())
+            assertEquals("safe",sibling.readText())
+            assertThrows(IllegalArgumentException::class.java) { fs.deleteAll(listOf(goodDir,badDir)) }
+            assertTrue(goodFile.exists())
+            assertTrue(sibling.exists())
+        } finally {
+            link.delete()
+        }
+    }
 }

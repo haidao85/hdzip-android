@@ -13,8 +13,9 @@ import java.nio.file.*
 import java.nio.file.attribute.BasicFileAttributes
 
 data class InputDoc(val uri:Uri,val path:String,val bytes:Long?,val folder:Boolean=false)
-data class Opened(val root:File,val archive:File,val entries:List<Member>,val original:SourceStamp?)
+data class Opened(val root:File,val archive:File,val entries:List<Member>,val original:SourceStamp?,val archiveStamp:SourceStamp?=original)
 data class Saved(val label:String,val folder:Uri?,val files:List<InputDoc>)
+class TarConfirmRequiredException(message:String):IOException(message)
 
 class Storage(private val resolver:ContentResolver, private val cache:File,
               binary:File, stopped:()->Boolean, private val report:(String,Long,Long?,Long)->Unit) {
@@ -35,6 +36,9 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
 
     companion object {
         private const val DIR=Docs.Document.MIME_TYPE_DIR
+        private const val SPACE_CHECK_BYTES=4L*1024*1024
+        private const val TAR_CONFIRM_BYTES=64L*1024*1024
+        private const val TAR_CONFIRM_RATIO=100L
         fun remove(root:File) {
             if(!root.exists()) return
             runCatching {
@@ -77,15 +81,24 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
             "Thiếu bộ nhớ trong cho dữ liệu tạm. Hãy giải phóng dung lượng rồi thử lại."
         }
     }
+    private fun moveAtomic(src:Path,dst:Path,replace:Boolean) {
+        try {
+            if(replace) Files.move(src,dst,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
+            else Files.move(src,dst,StandardCopyOption.ATOMIC_MOVE)
+        } catch(_:AtomicMoveNotSupportedException) {
+            if(!replace) require(!Files.exists(dst,LinkOption.NOFOLLOW_LINKS)) { "Đã có tệp cùng tên" }
+            Files.move(src,dst,StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
     private fun temp()=Files.createTempDirectory(cache.toPath(),"hdzip-").toFile()
     private fun input(uri:Uri)=if(uri.scheme=="file") file(uri).inputStream() else resolver.openInputStream(uri) ?: error("Không đọc được tệp nguồn")
-    private fun output(uri:Uri, expected:Long?=null):OutputStream {
+    private fun output(uri:Uri, expected:Long?=null, sync:Boolean=false):OutputStream {
         val fd=if(uri.scheme=="file") ParcelFileDescriptor.open(file(uri),ParcelFileDescriptor.MODE_WRITE_ONLY) else resolver.openFileDescriptor(uri,"w") ?: error("Không ghi được tệp")
         val out=ParcelFileDescriptor.AutoCloseOutputStream(fd)
         try {
-            val local=runCatching { OsConstants.S_ISREG(Os.fstat(out.fd).st_mode) }.getOrDefault(false)
+            val isRegular=runCatching { OsConstants.S_ISREG(Os.fstat(out.fd).st_mode) }.getOrDefault(false)
             fun verify(min:Long) {
-                if(!local) return
+                if(!isRegular) return
                 val stats=runCatching { Os.fstatvfs(out.fd) }.getOrNull() ?: return
                 if(stats.f_blocks>0 && stats.f_frsize>0)
                     require(stats.f_bavail.toDouble()*stats.f_frsize >= min.toDouble()+16*1024*1024) {
@@ -97,11 +110,19 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
                 var since=0L
                 override fun write(b:ByteArray,off:Int,len:Int) {
                     since+=len
-                    if(since>=8L*1024*1024) { verify(len.toLong()); since=0 }
+                    if(since>=SPACE_CHECK_BYTES) { verify(len.toLong()); since=0 }
                     super.write(b,off,len)
                 }
+                override fun close() {
+                    try {
+                        flush()
+                        if(sync && isRegular) runCatching { out.fd.sync() }
+                    } finally {
+                        out.close()
+                    }
+                }
             }
-        } catch(e:Exception) { out.close(); throw e }
+        } catch(e:Throwable) { out.close(); throw e }
     }
     fun info(uri:Uri):InputDoc=if(uri.scheme=="file") {
         val f=file(uri)
@@ -109,8 +130,16 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
         InputDoc(uri,ZipCore.safeName(f.name),if(f.isDirectory) null else f.length(),f.isDirectory)
     } else resolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE),
         null,null,null)?.use { c ->
-        if(!c.moveToFirst()) null else InputDoc(uri,ZipCore.safeName(c.getString(0)),
-            if(c.isNull(1)) null else c.getLong(1).takeIf { it>=0 })
+        if(!c.moveToFirst()) return@use null
+        val nameIdx=c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+        val sizeIdx=c.getColumnIndex(OpenableColumns.SIZE)
+        val rawName=if(nameIdx>=0 && !c.isNull(nameIdx)) c.getString(nameIdx) else null
+        val fallbackName=uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
+        val displayName=rawName?.takeIf { it.isNotBlank() }
+            ?: fallbackName?.takeIf { it.isNotBlank() }
+            ?: error("Không đọc được tên tệp")
+        val length=if(sizeIdx>=0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx).takeIf { it>=0 } else null
+        InputDoc(uri,ZipCore.safeName(displayName),length)
     } ?: error("Không đọc được thông tin tệp")
     private fun children(parent:Uri, visit:(String,Uri,Boolean,Long?,Long)->Unit) {
         if(parent.scheme=="file") {
@@ -127,10 +156,20 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
         val d=arrayOf(Docs.Document.COLUMN_DOCUMENT_ID,Docs.Document.COLUMN_DISPLAY_NAME,
             Docs.Document.COLUMN_MIME_TYPE,Docs.Document.COLUMN_SIZE,Docs.Document.COLUMN_LAST_MODIFIED)
         resolver.query(list,d,null,null,null)?.use { c->
+            val idIdx=c.getColumnIndex(Docs.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx=c.getColumnIndex(Docs.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx=c.getColumnIndex(Docs.Document.COLUMN_MIME_TYPE)
+            val sizeIdx=c.getColumnIndex(Docs.Document.COLUMN_SIZE)
+            val modIdx=c.getColumnIndex(Docs.Document.COLUMN_LAST_MODIFIED)
             while(c.moveToNext()) {
                 engine.check()
-                visit(c.getString(1),Docs.buildDocumentUriUsingTree(parent,c.getString(0)),c.getString(2)==DIR,
-                    if(c.isNull(3)) null else c.getLong(3).takeIf { it>=0 },c.getLong(4))
+                if(idIdx<0 || nameIdx<0 || c.isNull(idIdx) || c.isNull(nameIdx)) continue
+                val docId=c.getString(idIdx) ?: continue
+                val displayName=c.getString(nameIdx) ?: continue
+                val mime=if(mimeIdx>=0 && !c.isNull(mimeIdx)) c.getString(mimeIdx) else null
+                val length=if(sizeIdx>=0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx).takeIf { it>=0 } else null
+                val modified=if(modIdx>=0 && !c.isNull(modIdx)) c.getLong(modIdx) else 0L
+                visit(displayName,Docs.buildDocumentUriUsingTree(parent,docId),mime==DIR,length,modified)
             }
         } ?: error("Không thể đọc thư mục đã chọn")
     }
@@ -178,11 +217,16 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
     private fun copy(src:InputStream,dst:OutputStream,base:Long=0,temporary:Boolean=false):Long {
         val buf=ByteArray(262144)
         var count=0L
+        var sinceSpace=0L
         while(true) {
             engine.check()
             val n=src.read(buf)
             if(n<0) break
-            if(temporary && count%(8L*1024*1024)<buf.size) space(cache)
+            sinceSpace+=n
+            if(temporary && sinceSpace>=SPACE_CHECK_BYTES) {
+                sinceSpace=0L
+                space(cache)
+            }
             dst.write(buf,0,n)
             count+=n
             progress(base+count)
@@ -200,7 +244,7 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
 
     fun conflict(tree:Uri,name:String):Uri? {
         var found:Uri?=null
-        children(folderUri(tree)) { n,u,d,_,_ -> if(!d && n==name) found=u }
+        children(folderUri(tree)) { n,u,d,_,_ -> if(!d && n.equals(name,ignoreCase=true)) found=u }
         return found
     }
     // Commit a replacement only after the independently named new file is complete.
@@ -212,7 +256,12 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
             return Saved(result.path,parent,listOf(result))
         }
         if(parent.scheme=="file") {
-            Files.move(file(fresh).toPath(),file(old).toPath(),StandardCopyOption.REPLACE_EXISTING)
+            try {
+                moveAtomic(file(fresh).toPath(),file(old).toPath(),replace=true)
+            } catch(t:Throwable) {
+                runCatching { local.delete(file(fresh),false) }
+                throw t
+            }
             return renamed(old)
         }
         val save="HDZip-backup-"+java.util.UUID.randomUUID().toString()
@@ -238,6 +287,31 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
     }
     private fun publish(parent:Uri,mime:String,name:String,members:List<InputDoc> = emptyList(),write:(Uri)->Unit):Saved {
         engine.check()
+        if(parent.scheme=="file" && mime!=DIR) {
+            val parentDir=file(parent)
+            val safeTarget=ZipCore.safeName(name)
+            val finalFile=local.checked(File(parentDir,safeTarget))
+            require(!Files.exists(finalFile.toPath(),LinkOption.NOFOLLOW_LINKS)) { "Đã có $name. Hãy chọn tên khác." }
+            var partName=".hdzip-${java.util.UUID.randomUUID()}.part"
+            while(Files.exists(File(parentDir,partName).toPath(),LinkOption.NOFOLLOW_LINKS)) {
+                partName=".hdzip-${java.util.UUID.randomUUID()}.part"
+            }
+            val partFile=local.create(parentDir,partName,false)
+            try {
+                write(Uri.fromFile(partFile))
+                engine.check()
+                local.checked(finalFile)
+                require(!Files.exists(finalFile.toPath(),LinkOption.NOFOLLOW_LINKS)) { "Đã có $name. Hãy chọn tên khác." }
+                moveAtomic(partFile.toPath(),finalFile.toPath(),replace=false)
+                val finalUri=Uri.fromFile(finalFile)
+                val output=runCatching { info(finalUri) }.getOrElse { InputDoc(finalUri,safeTarget,null) }
+                return Saved(output.path,parent,listOf(output))
+            } catch(t:Throwable) {
+                if(!runCatching { local.delete(partFile,false); true }.getOrDefault(false))
+                    throw IOException("Không thể dọn kết quả dở dang. Hãy kiểm tra $partName.",t)
+                throw t
+            }
+        }
         val doc=newFile(parent,mime,name)
         try {
             write(doc)
@@ -245,10 +319,10 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
             val output=runCatching { info(doc) }.getOrElse { InputDoc(doc,name,null) }
             return if(mime==DIR) Saved(output.path,doc,members)
                 else Saved(output.path,parent,listOf(output))
-        } catch(e:Exception) {
+        } catch(t:Throwable) {
             if(!runCatching { if(doc.scheme=="file") { local.delete(file(doc),false);true } else Docs.deleteDocument(resolver,doc) }.getOrDefault(false))
-                throw IOException("Không thể dọn kết quả dở dang. Hãy kiểm tra $name.",e)
-            throw e
+                throw IOException("Không thể dọn kết quả dở dang. Hãy kiểm tra $name.",t)
+            throw t
         }
     }
     fun pack(sources:List<InputDoc>,tree:Uri,base:String,opt:Options,pass:CharArray,overwrite:Uri?=null):Saved {
@@ -261,10 +335,17 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
         }
         require(docs.isNotEmpty() && docs.size<=ZipCore.MAX_ITEMS) { "Chọn từ 1 đến 100.000 mục" }
         require(docs.map { it.path.lowercase() }.toSet().size==docs.size) { "Có hai mục trùng tên" }
-        if(overwrite!=null) require(docs.none {
-            it.uri==overwrite || (overwrite.scheme=="file" && readable(it)==file(overwrite)) ||
-            (overwrite.scheme!="file" && it.uri.authority==overwrite.authority && Docs.getDocumentId(it.uri)==Docs.getDocumentId(overwrite))
-        }) { "Hãy chọn tên khác để giữ nguyên tệp nguồn" }
+        if(overwrite!=null) {
+            val targetFile=if(overwrite.scheme=="file") file(overwrite) else readable(InputDoc(overwrite,"",null))
+            val targetDocId=if(overwrite.scheme!="file") runCatching { Docs.getDocumentId(overwrite) }.getOrNull() else null
+            require(docs.none { doc ->
+                val srcFile=readable(doc)
+                val srcDocId=if(doc.uri.scheme!="file") runCatching { Docs.getDocumentId(doc.uri) }.getOrNull() else null
+                doc.uri==overwrite ||
+                    (targetFile!=null && srcFile!=null && srcFile==targetFile) ||
+                    (targetDocId!=null && srcDocId!=null && doc.uri.authority.equals(overwrite.authority,ignoreCase=true) && srcDocId==targetDocId)
+            }) { "Hãy chọn tên khác để giữ nguyên tệp nguồn" }
+        }
         val single=docs.singleOrNull()?.takeUnless { it.folder }
         require(!opt.raw || single!=null) { "Chọn TAR.GZ, TAR.BZ2 hoặc TAR.XZ cho nhiều tệp và thư mục" }
         val direct=single!=null && pass.isEmpty() && opt.format!="tar" && !opt.compound
@@ -308,7 +389,7 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
                 else -> "application/octet-stream"
             }
             val actual=publish(parent,type,name) { dest ->
-                output(dest,if(opt.writableStream) null else result.length()).use { os ->
+                output(dest,if(opt.writableStream) null else result.length(),sync=true).use { os ->
                     if(opt.writableStream) encode(os)
                     else {
                         stage("Lưu tệp nén",result.length())
@@ -320,7 +401,7 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
         } finally { remove(dir) }
     }
 
-    fun open(uri:Uri,pass:CharArray):Opened {
+    fun open(uri:Uri,pass:CharArray,confirmTar:Boolean=false):Opened {
         val doc=info(uri)
         val original=if(uri.scheme=="file") SourceStamp.capture(file(uri)) else null
         val dir=temp()
@@ -332,22 +413,56 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
                 stage("Đọc tệp nén",doc.bytes)
                 importDoc(doc,it)
             }
+            var archiveStamp=original ?: if(archive.parentFile?.parentFile!=dir) SourceStamp.capture(archive) else null
             stage("Đọc danh sách")
             var entries=engine.list(archive,pass,dir)
             if(listOf(".tar.gz",".tar.bz2",".tar.xz",".tgz",".tbz2",".txz").any { doc.path.endsWith(it,true) }) {
-                val inner=entries.single()
+                require(entries.size==1 && !entries[0].folder) {
+                    "Tệp TAR nén không hợp lệ hoặc có nhiều hơn một luồng dữ liệu"
+                }
+                val inner=entries[0]
+                val archiveBytes=archive.length().coerceAtLeast(0L)
+                val safeFree=(cache.usableSpace-ZipCore.RESERVE).coerceAtLeast(0L)
+                if(inner.size!=null && inner.size>safeFree) {
+                    throw IOException("Thiếu bộ nhớ trong để mở lớp TAR. Hãy giải phóng dung lượng rồi thử lại.")
+                }
+                if(!confirmTar && inner.size!=null && inner.size>TAR_CONFIRM_BYTES && archiveBytes>0 &&
+                    inner.size>archiveBytes*TAR_CONFIRM_RATIO) {
+                    throw TarConfirmRequiredException(
+                        "Lớp TAR có tỷ lệ nén rất cao (~${inner.size/archiveBytes}x). Chỉ tiếp tục mở nếu bạn tin cậy nguồn tệp."
+                    )
+                }
                 val tar=File(dir,"inside.tar")
                 space(cache)
                 stage("Mở lớp TAR")
                 engine.watch={ space(cache) }
                 engine.onRead={ progress(it) }
-                tar.outputStream().use { engine.read(archive,inner.copy(size=null,stream=true),it,pass,dir) }
+                tar.outputStream().use { out ->
+                    engine.read(
+                        archive,
+                        inner.copy(size=null,stream=true),
+                        out,
+                        pass,
+                        dir,
+                        maxBytes=safeFree,
+                        onChunk={ written ->
+                            space(cache)
+                            if(!confirmTar && written>TAR_CONFIRM_BYTES && archiveBytes>0 &&
+                                written>archiveBytes*TAR_CONFIRM_RATIO) {
+                                throw TarConfirmRequiredException(
+                                    "Lớp TAR giải nén vượt 64 MB với tỷ lệ nén bất thường (>100x). Chỉ tiếp tục nếu bạn tin cậy nguồn tệp."
+                                )
+                            }
+                        }
+                    )
+                }
                 if(archive.parentFile?.parentFile==dir) archive.delete()
                 archive=tar
+                archiveStamp=null
                 entries=engine.list(tar,pass,dir)
             }
-            return Opened(dir,archive,entries,original)
-        } catch(e:Exception) { remove(dir); throw e }
+            return Opened(dir,archive,entries,original,archiveStamp)
+        } catch(t:Throwable) { remove(dir); throw t }
     }
 
     // Publish a single document without requesting access to the Downloads tree.
@@ -367,15 +482,18 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
             values.clear()
             values.put("is_pending",0)
             check(resolver.update(uri,values,null,null)==1) { "Không thể hoàn tất tệp trong Tải xuống" }
-        } catch(e:Exception) {
+        } catch(t:Throwable) {
             runCatching { resolver.delete(uri,null,null) }
-            throw e
+            throw t
         }
         val item=runCatching { info(uri) }.getOrElse { InputDoc(uri,name,null) }
         return Saved("Tải xuống/"+item.path,null,listOf(item))
     }
 
     fun extract(view:Opened,entries:List<Member>,tree:Uri?,plan:ExtractionPlan,pass:CharArray):Saved {
+        if(view.archiveStamp!=null) {
+            require(view.archiveStamp.matches(local)) { "Tệp nén gốc đã thay đổi. Hãy mở lại tệp." }
+        }
         val parent=tree?.let { folderUri(it) }
         if(plan.direct) {
             val entry=entries.single()
@@ -387,7 +505,7 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
             engine.watch={}
             engine.onRead={ progress(it) }
             val write:(Uri)->Unit={ uri ->
-                output(uri,entry.size).use { engine.read(view.archive,entry,it,pass,view.root) }
+                output(uri,entry.size,sync=true).use { engine.read(view.archive,entry,it,pass,view.root) }
             }
             if(parent==null && android.os.Build.VERSION.SDK_INT>=29)
                 return download(plan.name,mime,write)
@@ -400,15 +518,16 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
         val total=ZipCore.total(entries)
         val work=temp()
         try {
-            // Avoid repeated decoding of the same solid block for large selections.
-            val batch=files.size>8 && (total==null || total<cache.usableSpace-ZipCore.RESERVE)
+            // Avoid repeated decoding of the same solid block for large selections with known size.
+            val batch=files.size>8 && total!=null && total<cache.usableSpace-ZipCore.RESERVE
             val unpacked=File(work,"out")
             if(batch) {
-                space(cache,total ?: 0)
+                val safeFree=(cache.usableSpace-ZipCore.RESERVE).coerceAtLeast(0L)
+                space(cache,total!!)
                 engine.watch={ space(cache) }
                 stage("Giải nén",total)
                 engineProgress(total)
-                engine.unpack(view.archive,unpacked,pass,entries)
+                engine.unpack(view.archive,unpacked,pass,entries,maxTotalBytes=minOf(total,safeFree))
             }
             stage(if(batch) "Lưu kết quả" else "Giải nén trực tiếp",total)
             engine.percent={}
@@ -424,13 +543,13 @@ class Storage(private val resolver:ContentResolver, private val cache:File,
                     var at=root
                     var key=""
                     for(part in if(entry.folder) parts else parts.dropLast(1)) {
-                        key+="/$part"
+                        key+="/${part.lowercase()}"
                         at=dirs.getOrPut(key) { newFile(at,DIR,part) }
                     }
                     if(entry.folder) continue
                     val uri=newFile(at,"application/octet-stream",parts.last())
                     val before=done
-                    output(uri,entry.size).use { os ->
+                    output(uri,entry.size,sync=true).use { os ->
                         if(batch) {
                             val f=File(unpacked,entry.path)
                             require(f.isFile && (entry.size==null || f.length()==entry.size)) { "Tệp giải nén không khớp" }

@@ -99,7 +99,7 @@ class MainActivity : Activity() {
     private lateinit var filter:EditText
     private lateinit var plus:TextView
     private lateinit var bottom:LinearLayout
-    private var pending:((Uri)->Unit)?=null
+    private var pending:((Uri?)->Unit)?=null
     private var busy=false
     @Volatile private var stop=false
     private var meter:ProgressBar?=null
@@ -267,7 +267,7 @@ class MainActivity : Activity() {
             require(items.isNotEmpty() && items.size<=ZipCore.MAX_ITEMS)
             for(uri in items) {
                 require(uri.scheme=="content" && !uri.authority.isNullOrBlank() &&
-                    uri.authority?.substringAfterLast('@')!="$packageName.files")
+                    !uri.authority?.substringAfterLast('@').equals("$packageName.files", ignoreCase=true))
                 require(checkUriPermission(uri,android.os.Process.myPid(),android.os.Process.myUid(),
                     Intent.FLAG_GRANT_READ_URI_PERMISSION)==android.content.pm.PackageManager.PERMISSION_GRANTED)
             }
@@ -308,9 +308,11 @@ class MainActivity : Activity() {
             .setPositiveButton("Đóng",null).show()
     }
 
-    private fun publicUri(doc:InputDoc):Uri = if(doc.uri.scheme=="file")
-        androidx.core.content.FileProvider.getUriForFile(this,"$packageName.files",storage.file(doc.uri))
-        else doc.uri
+    private fun publicUri(doc:InputDoc):Uri = if(doc.uri.scheme=="file") {
+        val f=storage.file(doc.uri)
+        require(f.isFile) { "Không thể chia sẻ thư mục" }
+        androidx.core.content.FileProvider.getUriForFile(this,"$packageName.files",f)
+    } else doc.uri
 
     private fun share(doc:InputDoc) {
         runCatching {
@@ -671,8 +673,8 @@ class MainActivity : Activity() {
                     destination(if(up && index==0) dir.parentFile!! else File(dir,names[index]))
                 }
                 .setNeutralButton("Android") { _,_-> chooseFolder(2) }
-                .setNegativeButton("Hủy") { _,_-> pending=null }
-                .setOnCancelListener { pending=null }
+                .setNegativeButton("Hủy") { _,_-> val cb=pending;pending=null;cb?.invoke(null) }
+                .setOnCancelListener { val cb=pending;pending=null;cb?.invoke(null) }
                 .setPositiveButton("Chọn") { _,_-> val cb=pending;pending=null;cb?.invoke(Uri.fromFile(dir)) }
                 .show()
         }
@@ -717,7 +719,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Xóa vĩnh viễn $label?")
             .setMessage("Bao gồm mọi tệp con và tệp ẩn. Không thể hoàn tác.")
             .setNegativeButton("Hủy",null).setPositiveButton("Xóa") { _,_->
-                job("Đang xóa",{ files.forEach { storage.local.delete(it) } },
+                job("Đang xóa",{ storage.local.deleteAll(files) },
                     { toast(it.message ?: "Không xóa được");reload() }) { reload() }
             }.show()
     }
@@ -838,9 +840,11 @@ class MainActivity : Activity() {
             r.archive -> openArchive(d)
             else -> runCatching {
                 val uri=publicUri(d)
-                startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,MimeTypeMap.getSingleton().getMimeTypeFromExtension(r.name.substringAfterLast('.').lowercase())
-                    ?: contentResolver.getType(uri) ?: "*/*")
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                val mime=MimeTypeMap.getSingleton().getMimeTypeFromExtension(r.name.substringAfterLast('.',"").lowercase())
+                    ?: contentResolver.getType(uri) ?: "*/*"
+                val view=Intent(Intent.ACTION_VIEW).setDataAndType(uri,mime)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                startActivity(if(mime=="*/*" || mime=="application/octet-stream") Intent.createChooser(view,"Mở tệp bằng") else view)
             }.onFailure { toast("Không có ứng dụng mở tệp này") }
         }
     }
@@ -876,18 +880,22 @@ class MainActivity : Activity() {
     }
     private fun release() {
         archive?.let { thread { Storage.remove(it.root) } }
-        archive=null;prefix="";secret.fill(' ');secret=charArrayOf()
+        archive=null;prefix="";secret.fill('\u0000');secret=charArrayOf()
     }
     private fun closeArchive() { release();reset() }
     override fun onDestroy() {
         stop=true
+        val cb=pending;pending=null;cb?.invoke(null)
         if(!busy) release()
         super.onDestroy()
     }
     override fun onActivityResult(code:Int,result:Int,data:Intent?) {
         super.onActivityResult(code,result,data)
         val callback=pending;pending=null
-        if(result!=RESULT_OK || data==null) return
+        if(result!=RESULT_OK || data==null) {
+            callback?.invoke(null)
+            return
+        }
         val uri=data.data
         when(code) {
             1 -> if(uri!=null) {
@@ -900,7 +908,7 @@ class MainActivity : Activity() {
                 }
                 mount(uri)
             }
-            2 -> if(uri!=null) callback?.invoke(Storage.folderUri(uri))
+            2 -> callback?.invoke(uri?.let { Storage.folderUri(it) })
             3,4,5 -> {
                 val clip=data.clipData
                 val uris=if(clip!=null) List(clip.itemCount) { clip.getItemAt(it).uri }.filterNotNull().distinct()
@@ -916,6 +924,16 @@ class MainActivity : Activity() {
         hint=t;isSaveEnabled=false;setSingleLine();textSize=16f;setTextColor(ink)
     }
     private fun form()=box(true).apply { setPadding(dp(22),dp(10),dp(22),0) }
+    private fun hasInvalidPasswordChars(cs:CharSequence):Boolean =
+        (0 until cs.length).any { cs[it]=='\n' || cs[it]=='\r' || cs[it]=='\u0000' }
+    private fun takePassword(edit:EditText):CharArray {
+        val text=edit.text
+        val len=text.length
+        val chars=CharArray(len)
+        if(len>0) text.getChars(0,len,chars,0)
+        text.clear()
+        return chars
+    }
     private fun password(form:LinearLayout):EditText {
         val row=box()
         val pass=field("Mật khẩu nếu có").apply {
@@ -933,10 +951,11 @@ class MainActivity : Activity() {
         row.addView(reveal,dp(50),dp(48));form.addView(row,-1,-2)
         return pass
     }
-    private fun dialog(title:String,form:LinearLayout,yes:String,go:()->Boolean) {
+    private fun dialog(title:String,form:LinearLayout,yes:String,onDismiss:(()->Unit)?=null,go:()->Boolean) {
         val wrap=ScrollView(this);wrap.addView(form)
         val d=AlertDialog.Builder(this).setTitle(title).setView(wrap).setNegativeButton("Hủy",null)
             .setPositiveButton(yes,null).create()
+        if(onDismiss!=null) d.setOnDismissListener { onDismiss() }
         d.show()
         d.getButton(-1).setOnClickListener { if(go()) d.dismiss() }
     }
@@ -948,8 +967,10 @@ class MainActivity : Activity() {
         b.gravity=Gravity.START or Gravity.CENTER_VERTICAL
         b.setOnClickListener {
             pending={ uri ->
-                dest=uri
-                b.text="Lưu tại "+runCatching { storage.info(uri).path }.getOrDefault("thư mục đã chọn")+"  ·  Đổi"
+                if(uri!=null) {
+                    dest=uri
+                    b.text="Lưu tại "+runCatching { storage.info(uri).path }.getOrDefault("thư mục đã chọn")+"  ·  Đổi"
+                }
             }
             if(allAccess() && (localMode || current==null)) {
                 destination(dest?.takeIf { it.scheme=="file" }?.let { storage.file(it) } ?: rootDir)
@@ -1011,51 +1032,84 @@ class MainActivity : Activity() {
             override fun onItemSelected(p:AdapterView<*>?,v:View?,pos:Int,id:Long)=update(pos)
             override fun onNothingSelected(p:AdapterView<*>?) {}
         }
-        dialog("Tạo tệp nén",form,"Nén") {
+        dialog("Tạo tệp nén",form,"Nén",onDismiss={ pass.text.clear() }) {
             val f=formats[fmt.selectedItemPosition]
             val opt=Options(f,listOf(0,1,3,5,7,9)[level.selectedItemPosition],listOf(0,1,2,4,6,8)[cpu.selectedItemPosition])
             val base=name.text.toString().trim().let { if(it.endsWith(".$f",true)) it.dropLast(f.length+1) else it }
             if(runCatching { ZipCore.safeName(base);ZipCore.safeName("$base.$f") }.isFailure) {
                 name.error="Tên không hợp lệ";return@dialog false
             }
-            if(f=="zip" && pass.text.any { it.code !in 32..126 }) {
+            if(opt.supportsPassword && hasInvalidPasswordChars(pass.text)) {
+                pass.error="Mật khẩu không được chứa ký tự xuống dòng hoặc ký tự rỗng";return@dialog false
+            }
+            if(f=="zip" && (0 until pass.length()).any { pass.text[it].code !in 32..126 }) {
                 pass.error="Mật khẩu có dấu cần 7Z";return@dialog false
             }
-            val key=if(opt.supportsPassword) pass.text.toString().toCharArray() else charArrayOf()
+            val key=if(opt.supportsPassword) takePassword(pass) else charArrayOf()
             fun save(dest:Uri,old:Uri?=null) {
                 job("Đang nén",{
-                    try { storage.pack(docs,dest,base,opt,key,old) } finally { key.fill(' ') }
-                }) { completed(it) }
+                    try { storage.pack(docs,dest,base,opt,key,old) } finally { key.fill('\u0000') }
+                },onAbort={ key.fill('\u0000') }) { completed(it) }
             }
             fun check(dest:Uri) {
-                job("Kiểm tra nơi lưu",{ storage.conflict(dest,"$base.$f") }) { existing ->
+                job("Kiểm tra nơi lưu",{ storage.conflict(dest,"$base.$f") },
+                    failure={ key.fill('\u0000');toast(it.message ?: "Không hoàn tất được tác vụ") },
+                    onAbort={ key.fill('\u0000') }) { existing ->
                     if(existing==null) save(dest)
-                    else AlertDialog.Builder(this).setTitle("Đã có $base.$f")
-                        .setItems(arrayOf("Tự đánh số","Đổi tên","Ghi đè…")) { _,i->
-                            when(i) {
-                                0 -> save(dest)
-                                1 -> pack(docs)
-                                else -> AlertDialog.Builder(this).setTitle("Thay thế $base.$f?")
-                                    .setPositiveButton("Thay thế") { _,_->save(dest,existing) }
-                                    .setNegativeButton("Hủy",null).show()
-                            }
-                        }.show()
+                    else {
+                        var handedOff=false
+                        val conflictDialog=AlertDialog.Builder(this).setTitle("Đã có $base.$f")
+                            .setItems(arrayOf("Tự đánh số","Đổi tên","Ghi đè…")) { _,i->
+                                when(i) {
+                                    0 -> { handedOff=true; save(dest) }
+                                    1 -> pack(docs)
+                                    else -> {
+                                        handedOff=true
+                                        var confirmed=false
+                                        val replaceDialog=AlertDialog.Builder(this).setTitle("Thay thế $base.$f?")
+                                            .setPositiveButton("Thay thế") { _,_-> confirmed=true; save(dest,existing) }
+                                            .setNegativeButton("Hủy",null).create()
+                                        replaceDialog.setOnDismissListener { if(!confirmed) key.fill('\u0000') }
+                                        replaceDialog.show()
+                                    }
+                                }
+                            }.create()
+                        conflictDialog.setOnDismissListener { if(!handedOff) key.fill('\u0000') }
+                        conflictDialog.show()
+                    }
                 }
             }
-            where()?.let { check(it) } ?: run { pending={check(it)};chooseFolder(2) }
+            where()?.let { check(it) } ?: run { pending={ if(it!=null) check(it) else key.fill('\u0000') };chooseFolder(2) }
             true
         }
     }
-    private fun openArchive(doc:InputDoc,immediate:Boolean=false,key:CharArray=charArrayOf()) {
-        job("Mở ${doc.path}",{ storage.open(doc.uri,key) },{ e->
-            key.fill(' ')
-            if(!stop) {
-                val form=form()
-                form.addView(text(e.message ?: "Không mở được tệp",14,muted).apply { setSingleLine(false) })
-                val pass=password(form)
-                dialog("Thử lại",form,"Mở") { openArchive(doc,immediate,pass.text.toString().toCharArray());true }
+    private fun openArchive(doc:InputDoc,immediate:Boolean=false,key:CharArray=charArrayOf(),confirmTar:Boolean=false) {
+        job("Mở ${doc.path}",{ storage.open(doc.uri,key,confirmTar) },{ e->
+            if(e is TarConfirmRequiredException && !confirmTar && !stop) {
+                var accepted=false
+                val warn=AlertDialog.Builder(this).setTitle("Cảnh báo tệp TAR nén")
+                    .setMessage(e.message ?: "Lớp TAR có tỷ lệ nén bất thường. Chỉ tiếp tục nếu bạn tin cậy nguồn tệp.")
+                    .setNegativeButton("Hủy",null)
+                    .setPositiveButton("Tiếp tục mở") { _,_-> accepted=true; openArchive(doc,immediate,key,true) }
+                    .create()
+                warn.setOnDismissListener { if(!accepted) key.fill('\u0000') }
+                warn.show()
+            } else {
+                key.fill('\u0000')
+                if(!stop) {
+                    val form=form()
+                    form.addView(text(e.message ?: "Không mở được tệp",14,muted).apply { setSingleLine(false) })
+                    val pass=password(form)
+                    dialog("Thử lại",form,"Mở",onDismiss={ pass.text.clear() }) {
+                        if(hasInvalidPasswordChars(pass.text)) {
+                            pass.error="Mật khẩu không được chứa ký tự xuống dòng hoặc ký tự rỗng";return@dialog false
+                        }
+                        openArchive(doc,immediate,takePassword(pass))
+                        true
+                    }
+                }
             }
-        }) { view ->
+        },onAbort={ key.fill('\u0000') }) { view ->
             release()
             archive=view;archiveName=doc.path;secret=key
             reset()
@@ -1079,22 +1133,28 @@ class MainActivity : Activity() {
         wrap.setOnCheckedChangeListener { _,on->name.visibility=if(on) View.VISIBLE else View.GONE }
         val pass=password(form)
         if(secret.isNotEmpty()) pass.hint="Dùng mật khẩu đã nhập"
-        dialog("Giải nén · $archiveName",form,"Giải nén") {
+        dialog("Giải nén · $archiveName",form,"Giải nén",onDismiss={ pass.text.clear() }) {
             val plan=runCatching { ExtractionPlan.forSelection(entries,name.text.toString().trim(),wrap.isChecked) }
                 .getOrElse { name.error="Tên không hợp lệ";return@dialog false }
-            val key=if(pass.length()>0) pass.text.toString().toCharArray() else secret.copyOf()
+            if(hasInvalidPasswordChars(pass.text)) {
+                pass.error="Mật khẩu không được chứa ký tự xuống dòng hoặc ký tự rỗng";return@dialog false
+            }
+            val key=if(pass.length()>0) takePassword(pass) else secret.copyOf()
             fun save(dest:Uri?) {
                 job("Đang giải nén",{
-                    try { storage.extract(view,entries,dest,plan,key) } finally { key.fill(' ') }
-                }) { completed(it,true,if(entries==view.entries) view.original else null) }
+                    try { storage.extract(view,entries,dest,plan,key) } finally { key.fill('\u0000') }
+                },onAbort={ key.fill('\u0000') }) {
+                    val all=entries.size==view.entries.size && entries.toSet()==view.entries.toSet()
+                    completed(it,true,if(all) view.original else null)
+                }
             }
             val dest=where()
-            if(dest!=null || single && plan.direct) save(dest) else { pending={save(it)};chooseFolder(2) }
+            if(dest!=null || single && plan.direct) save(dest) else { pending={ if(it!=null) save(it) else key.fill('\u0000') };chooseFolder(2) }
             true
         }
     }
-    private fun <T> job(title:String,work:()->T,failure:((Exception)->Unit)?=null,done:(T)->Unit) {
-        if(busy || isDestroyed) return
+    private fun <T> job(title:String,work:()->T,failure:((Exception)->Unit)?=null,onAbort:(()->Unit)?=null,done:(T)->Unit) {
+        if(busy || isDestroyed) { onAbort?.invoke(); return }
         busy=true;stop=false
         val form=form()
         message=text(title,15).apply { setSingleLine(false) }
@@ -1120,6 +1180,7 @@ class MainActivity : Activity() {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
                 if(isDestroyed || isFinishing || stop) {
+                    onAbort?.invoke()
                     (result.getOrNull() as? Opened)?.let { thread { Storage.remove(it.root) } }
                     if(isDestroyed || isFinishing) release() else toast("Đã hủy")
                 } else result.fold(done) { e ->

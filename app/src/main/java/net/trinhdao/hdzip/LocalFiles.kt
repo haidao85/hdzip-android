@@ -2,9 +2,11 @@ package net.trinhdao.hdzip
 
 import java.io.File
 import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardOpenOption
+import java.util.UUID
 
 /** Only objects reached through the primary shared volume may be edited. */
 class LocalFiles(root: File, private val checkRunning: () -> Unit = {}) {
@@ -32,21 +34,63 @@ class LocalFiles(root: File, private val checkRunning: () -> Unit = {}) {
     }
 
     fun rename(source: File, name: String): File {
-        val dest = vacant(checked(source).parentFile!!, name)
-        Files.move(source.toPath(), dest.toPath())
+        val src = checked(source)
+        val safe = ZipCore.safeName(name)
+        val parent = src.parentFile!!
+        require(checked(parent, true).isDirectory) { "Thư mục không còn tồn tại" }
+        if (src.name == safe) return src
+        if (src.name.equals(safe, ignoreCase = true)) {
+            val dest = checked(File(parent, safe))
+            val destExists = Files.exists(dest.toPath(), LinkOption.NOFOLLOW_LINKS)
+            if (destExists && !Files.isSameFile(src.toPath(), dest.toPath())) {
+                throw IllegalArgumentException("Đã có $name. Hãy chọn tên khác.")
+            }
+            var temp = File(parent, ".hdzip-ren-${UUID.randomUUID()}")
+            while (Files.exists(temp.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                temp = File(parent, ".hdzip-ren-${UUID.randomUUID()}")
+            }
+            checked(temp)
+            Files.move(src.toPath(), temp.toPath())
+            try {
+                Files.move(temp.toPath(), dest.toPath())
+            } catch (failure: Throwable) {
+                runCatching { Files.move(temp.toPath(), src.toPath()) }
+                throw failure
+            }
+            return dest
+        }
+        val dest = vacant(parent, safe)
+        Files.move(src.toPath(), dest.toPath())
         return dest
     }
 
     private fun children(dir: File) = dir.listFiles() ?: throw IOException("Không đọc được ${dir.name}")
 
-    fun delete(file: File, cancellable: Boolean = true) {
+    private fun verifyDeletable(file: File, cancellable: Boolean) {
         if (cancellable) checkRunning()
-        if (checked(file).isDirectory) children(file).forEach { delete(it, cancellable) }
+        if (checked(file).isDirectory) children(file).forEach { verifyDeletable(it, cancellable) }
+    }
+
+    private fun deleteVerified(file: File, cancellable: Boolean) {
+        if (cancellable) checkRunning()
+        if (checked(file).isDirectory) children(file).forEach { deleteVerified(it, cancellable) }
         Files.delete(file.toPath())
     }
 
+    fun delete(file: File, cancellable: Boolean = true) {
+        verifyDeletable(file, cancellable)
+        deleteVerified(file, cancellable)
+    }
+
+    fun deleteAll(files: List<File>, cancellable: Boolean = true) {
+        files.forEach { verifyDeletable(it, cancellable) }
+        files.forEach { deleteVerified(it, cancellable) }
+    }
+
     fun transfer(sources: List<File>, parent: File, move: Boolean, progress: (Long) -> Unit) {
-        require(sources.isNotEmpty() && sources.map { it.name.lowercase() }.distinct().size == sources.size)
+        require(sources.isNotEmpty() && sources.map { it.name.lowercase() }.distinct().size == sources.size) {
+            "Danh sách nguồn không hợp lệ hoặc trùng tên"
+        }
         val targets = sources.map { source ->
             require(checked(source).exists()) { "Không còn ${source.name}" }
             val dest = vacant(parent, source.name)
@@ -85,20 +129,28 @@ class LocalFiles(root: File, private val checkRunning: () -> Unit = {}) {
             }
         }
         val moved = mutableListOf<Pair<File,File>>()
+        val copiedForMove = mutableListOf<File>()
         try {
             sources.zip(targets).forEach { (src, dest) ->
                 checkRunning()
                 if (move) {
-                    Files.move(src.toPath(), dest.toPath())
-                    moved.add(src to dest)
+                    try {
+                        Files.move(src.toPath(), dest.toPath())
+                        moved.add(src to dest)
+                    } catch (e: IOException) {
+                        if (e is FileAlreadyExistsException || Files.exists(dest.toPath(), LinkOption.NOFOLLOW_LINKS)) throw e
+                        copy(src, dest)
+                        copiedForMove.add(src)
+                    }
                 } else copy(src, dest)
             }
-        } catch (failure: Exception) {
+        } catch (failure: Throwable) {
             created.asReversed().forEach { runCatching { Files.deleteIfExists(checked(it).toPath()) } }
             moved.asReversed().forEach { (src, dest) ->
                 runCatching { Files.move(checked(dest).toPath(), checked(src).toPath()) }
             }
             throw failure
         }
+        copiedForMove.forEach { delete(it, cancellable = false) }
     }
 }

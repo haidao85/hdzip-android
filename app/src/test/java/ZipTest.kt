@@ -172,4 +172,258 @@ class ZipTest {
             ExtractionPlan.forSelection(listOf(Member("../a",0)),"zip",false)
         }
     }
+
+    private data class ZipSpec(
+        val name:String,
+        val data:ByteArray,
+        val comment:String="",
+        val createSystem:Int=3,
+        val externalAttr:Int=0x81800000.toInt()
+    )
+
+    private fun writeStoredZip(dest:File, specs:List<ZipSpec>) {
+        fun u16(out:OutputStream, v:Int) { out.write(v and 0xFF); out.write((v ushr 8) and 0xFF) }
+        fun u32(out:OutputStream, v:Int) {
+            out.write(v and 0xFF); out.write((v ushr 8) and 0xFF)
+            out.write((v ushr 16) and 0xFF); out.write((v ushr 24) and 0xFF)
+        }
+        val body=ByteArrayOutputStream()
+        val cd=ByteArrayOutputStream()
+        for(s in specs) {
+            val nameBytes=s.name.toByteArray(Charsets.UTF_8)
+            val commentBytes=s.comment.toByteArray(Charsets.UTF_8)
+            val crc=java.util.zip.CRC32().apply { update(s.data) }.value.toInt()
+            val offset=body.size()
+            u32(body, 0x04034b50)
+            u16(body, 20); u16(body, 0x0800); u16(body, 0)
+            u16(body, 0); u16(body, 0)
+            u32(body, crc); u32(body, s.data.size); u32(body, s.data.size)
+            u16(body, nameBytes.size); u16(body, 0)
+            body.write(nameBytes); body.write(s.data)
+
+            u32(cd, 0x02014b50)
+            u16(cd, (s.createSystem shl 8) or 20)
+            u16(cd, 20); u16(cd, 0x0800); u16(cd, 0)
+            u16(cd, 0); u16(cd, 0)
+            u32(cd, crc); u32(cd, s.data.size); u32(cd, s.data.size)
+            u16(cd, nameBytes.size); u16(cd, 0); u16(cd, commentBytes.size)
+            u16(cd, 0); u16(cd, 0); u32(cd, s.externalAttr); u32(cd, offset)
+            cd.write(nameBytes); cd.write(commentBytes)
+        }
+        val cdBytes=cd.toByteArray()
+        val cdOffset=body.size()
+        FileOutputStream(dest).use { out ->
+            out.write(body.toByteArray())
+            out.write(cdBytes)
+            u32(out, 0x06054b50)
+            u16(out, 0); u16(out, 0)
+            u16(out, specs.size); u16(out, specs.size)
+            u32(out, cdBytes.size); u32(out, cdOffset)
+            u16(out, 0)
+        }
+    }
+
+    private data class TarSpec(
+        val name:String,
+        val type:Char,
+        val mode:Int=0b110_100_100,
+        val data:ByteArray=ByteArray(0),
+        val linkName:String=""
+    )
+
+    private fun writeTar(dest:File, specs:List<TarSpec>) {
+        FileOutputStream(dest).use { out ->
+            for(s in specs) {
+                val h=ByteArray(512)
+                fun putStr(off:Int, maxLen:Int, v:String) {
+                    val b=v.toByteArray(Charsets.UTF_8)
+                    System.arraycopy(b, 0, h, off, minOf(b.size, maxLen))
+                }
+                fun putOct(off:Int, len:Int, v:Long) {
+                    val str=v.toString(8).padStart(len-1, '0')
+                    putStr(off, len-1, str)
+                }
+                putStr(0, 100, s.name)
+                putOct(100, 8, s.mode.toLong())
+                putOct(108, 8, 0); putOct(116, 8, 0)
+                putOct(124, 12, if(s.type=='0') s.data.size.toLong() else 0L)
+                putOct(136, 12, 0)
+                for(i in 148 until 156) h[i]=' '.code.toByte()
+                h[156]=s.type.code.toByte()
+                putStr(157, 100, s.linkName)
+                putStr(257, 6, "ustar")
+                putStr(263, 2, "00")
+                var sum=0
+                for(b in h) sum+=b.toInt() and 0xFF
+                val chk=sum.toString(8).padStart(6, '0')
+                putStr(148, 6, chk)
+                h[154]=0; h[155]=' '.code.toByte()
+                out.write(h)
+                if(s.type=='0' && s.data.isNotEmpty()) {
+                    out.write(s.data)
+                    val rem=s.data.size % 512
+                    if(rem!=0) out.write(ByteArray(512-rem))
+                }
+            }
+            out.write(ByteArray(1024))
+        }
+    }
+
+    @Test fun parseMultilineCommentAndRejectTrailingBlocks() {
+        val valid="Path = note.txt\nSize = 4\nComment = line1\ncontinuation\nfoo = bar\nCRC = 12345678\n\n"
+        val parsed=ZipCore.parse(BufferedReader(StringReader(valid)), "fallback")
+        assertEquals(listOf(Member("note.txt", 4L)), parsed)
+
+        val badInputs=listOf(
+            "Path = a.txt\nSize = 5\nComment = ok\nPath = fake.txt\nSize = 9\n\n",
+            "Path = a.txt\nSize = 5\nComment = ok\n\nSymbolic Link = /etc/passwd\n\n",
+            "Path = a.txt\nSize = 5\nComment = ok\n\nHard Link = a.txt\n\n",
+            "Path = a.txt\nSize = 5\nComment = ok\n\nAttributes = L\n\n",
+            "Path = a.txt\nSize = 5\nComment = ok\n\nMode = lrwxrwxrwt\n\n",
+            "Path = a.txt\nSize = 5\nComment = ok\n\nCRC = 12345678\n\n",
+            "Path = a.txt\nSize = 5\nComment = ok\n\ntrailing\n\n"
+        )
+        for(bad in badInputs) {
+            assertThrows(IllegalArgumentException::class.java) { ZipCore.parse(bad, "fb") }
+        }
+
+        val zip=File(tmp.root, "comment.zip")
+        writeStoredZip(zip, listOf(ZipSpec("real.txt", "hello".toByteArray(), "line1\n\nPath = fake.txt\nSize = 5\nSymbolic Link = /etc/passwd")))
+        val entries=engine.list(zip, charArrayOf(), tmp.root)
+        assertEquals(listOf("real.txt"), entries.map { it.path })
+    }
+
+    @Test fun rejectLinksAndSpecialEntries() {
+        val badParse=listOf(
+            "Path = x\nSize = 1\nAttributes =  lrwsrwxrwx\n\n",
+            "Path = x\nSize = 1\nAttributes =  lrwxrwxrwt\n\n",
+            "Path = x\nSize = 1\nAttributes = L\n\n",
+            "Path = x\nSize = 1\nAttributes = D L\n\n",
+            "Path = x\nSize = 1\nMode = crw-r--r--\n\n",
+            "Path = x\nSize = 1\nMode = brw-r--r--\n\n",
+            "Path = x\nSize = 1\nMode = prw-r--r--\n\n",
+            "Path = x\nSize = 1\nMode = srw-r--r--\n\n",
+            "Path = x\nSize = 1\nLink = other\n\n",
+            "Path = x\nSize = 1\nCopy Link = other\n\n",
+            "Path = x\nSize = 1\nAlternate Stream = +\n\n"
+        )
+        for(s in badParse) {
+            assertThrows(s, IllegalArgumentException::class.java) { ZipCore.parse(s, "fb") }
+        }
+
+        val zipSym=File(tmp.root, "zipsym.zip")
+        writeStoredZip(zipSym, listOf(ZipSpec("zsym", "../outside".toByteArray(), createSystem=3, externalAttr=(0b1010_001_111_111_111 shl 16))))
+        assertThrows(IllegalArgumentException::class.java) { engine.list(zipSym, charArrayOf(), tmp.root) }
+        assertThrows(IllegalArgumentException::class.java) { engine.unpack(zipSym, File(tmp.root, "out-zsym"), charArrayOf()) }
+
+        val zipReparse=File(tmp.root, "reparse.zip")
+        writeStoredZip(zipReparse, listOf(ZipSpec("rep", "target".toByteArray(), createSystem=0, externalAttr=0x400)))
+        assertThrows(IllegalArgumentException::class.java) { engine.list(zipReparse, charArrayOf(), tmp.root) }
+        assertThrows(IllegalArgumentException::class.java) { engine.unpack(zipReparse, File(tmp.root, "out-rep"), charArrayOf()) }
+
+        val tarSym=File(tmp.root, "sym.tar")
+        writeTar(tarSym, listOf(TarSpec("sym", '2', mode=0b111_111_111_111, linkName="../outside")))
+        assertThrows(IllegalArgumentException::class.java) { engine.list(tarSym, charArrayOf(), tmp.root) }
+        assertThrows(IllegalArgumentException::class.java) { engine.unpack(tarSym, File(tmp.root, "out-tsym"), charArrayOf()) }
+
+        val tarHard=File(tmp.root, "hard.tar")
+        writeTar(tarHard, listOf(
+            TarSpec("good.txt", '0', data="ok".toByteArray()),
+            TarSpec("hard.txt", '1', linkName="good.txt")
+        ))
+        assertThrows(IllegalArgumentException::class.java) { engine.list(tarHard, charArrayOf(), tmp.root) }
+        assertThrows(IllegalArgumentException::class.java) { engine.unpack(tarHard, File(tmp.root, "out-thard"), charArrayOf()) }
+
+        val tarFifo=File(tmp.root, "fifo.tar")
+        writeTar(tarFifo, listOf(TarSpec("pipe", '6', mode=0b001_000_110_100_100)))
+        assertThrows(IllegalArgumentException::class.java) { engine.list(tarFifo, charArrayOf(), tmp.root) }
+        assertThrows(IllegalArgumentException::class.java) { engine.unpack(tarFifo, File(tmp.root, "out-tfifo"), charArrayOf()) }
+    }
+
+    @Test fun specialNamesRoundTripWithReal7zz() {
+        val specs=listOf(
+            ZipSpec("@atfile.txt", "at-content".toByteArray()),
+            ZipSpec("-dash.txt", "dash-content".toByteArray()),
+            ZipSpec("a*b.txt", "star-exact".toByteArray()),
+            ZipSpec("axxxb.txt", "other-file".toByteArray()),
+            ZipSpec(" lead.txt", "lead-space".toByteArray()),
+            ZipSpec("trail.txt ", "trail-space".toByteArray()),
+            ZipSpec("a\"b.txt", "quote-content".toByteArray()),
+            ZipSpec("dir/ sub.txt", "nested-space".toByteArray())
+        )
+        val zip=File(tmp.root, "special.zip")
+        writeStoredZip(zip, specs)
+        val entries=engine.list(zip, charArrayOf(), tmp.root)
+        assertEquals(specs.map { it.name }.toSet(), entries.map { it.path }.toSet())
+
+        for(spec in specs) {
+            val m=entries.single { it.path==spec.name }
+            val out=ByteArrayOutputStream()
+            engine.read(zip, m, out, charArrayOf(), tmp.root)
+            assertArrayEquals("read ${spec.name}", spec.data, out.toByteArray())
+        }
+
+        val unpacked=File(tmp.root, "special-out")
+        engine.unpack(zip, unpacked, charArrayOf(), selected=entries)
+        for(spec in specs) {
+            assertArrayEquals("unpack ${spec.name}", spec.data, File(unpacked, spec.name).readBytes())
+        }
+    }
+
+    @Test fun createDoesNotCreateTempInInput() {
+        val src=tmp.newFolder("src-clean")
+        File(src, "doc.txt").writeText("clean")
+        val archive=File(tmp.root, "clean.zip")
+        engine.create(src, archive, Options("zip"), charArrayOf())
+        assertEquals(listOf("doc.txt"), src.list()?.toList())
+        assertEquals(listOf("doc.txt"), engine.list(archive, charArrayOf(), tmp.root).map { it.path })
+    }
+
+    @Test fun streamAndBatchSizeLimits() {
+        val src=tmp.newFolder("bomb-src")
+        val big=ByteArray(5*1024*1024)
+        File(src, "zeros.bin").writeBytes(big)
+        val archive=File(tmp.root, "zeros.zip")
+        engine.pack(src, archive, "zip", charArrayOf())
+        val entry=engine.list(archive, charArrayOf(), tmp.root).single()
+
+        assertThrows(IOException::class.java) {
+            engine.read(archive, entry, ByteArrayOutputStream(), charArrayOf(), tmp.root, maxBytes=1024L)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            engine.unpack(archive, File(tmp.root, "bomb-out"), charArrayOf(), maxTotalBytes=1024L)
+        }
+        var chunks=0
+        val out=ByteArrayOutputStream()
+        val written=engine.read(archive, entry, out, charArrayOf(), tmp.root, onChunk={ chunks++ })
+        assertEquals(big.size.toLong(), written)
+        assertTrue(chunks>=1)
+    }
+
+    @Test fun caseInsensitiveFoldersAndFileDirConflict() {
+        val merged=ZipCore.parse("Path = Folder/a.txt\nSize = 1\n\nPath = folder/b.txt\nSize = 2\n\n", "fb")
+        assertEquals(2, merged.size)
+        val plan=ExtractionPlan.forSelection(merged, "out", false)
+        assertTrue(plan.stripRoot)
+        assertEquals("Folder", plan.name)
+
+        assertThrows(IllegalArgumentException::class.java) {
+            ZipCore.parse("Path = Folder\nSize = 1\n\nPath = folder/a.txt\nSize = 2\n\n", "fb")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ZipCore.parse("Path = Folder\nFolder = +\nSize = 0\n\nPath = folder\nSize = 2\n\n", "fb")
+        }
+    }
+
+    @Test fun rejectControlCharsInPassword() {
+        val src=tmp.newFolder("pw-src")
+        File(src, "a.txt").writeText("hi")
+        val archive=File(tmp.root, "pw.7z")
+        for(bad in listOf("a\nb", "a\rb", "a\u0000b")) {
+            val ex=assertThrows(IllegalArgumentException::class.java) {
+                engine.pack(src, archive, "7z", bad.toCharArray())
+            }
+            assertTrue(ex.message.orEmpty().contains("Mật khẩu"))
+        }
+    }
 }
