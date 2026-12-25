@@ -14,16 +14,16 @@ class LocalFiles(root: File, private val checkRunning: () -> Unit = {}) {
 
     fun checked(file: File, allowRoot: Boolean = false): File {
         val path = file.absoluteFile.toPath()
-        require(path.startsWith(root.toPath()) && path.normalize() == path &&
+        requireUser(path.startsWith(root.toPath()) && path.normalize() == path &&
             (allowRoot || file != root) && file.canonicalFile == file.absoluteFile &&
             !Files.isSymbolicLink(path)) { "Đường dẫn hoặc liên kết không được phép" }
         return file
     }
 
     private fun vacant(parent: File, name: String): File {
-        require(checked(parent, true).isDirectory) { "Thư mục không còn tồn tại" }
+        requireUser(checked(parent, true).isDirectory) { "Thư mục không còn tồn tại" }
         val dest = checked(File(parent, ZipCore.safeName(name)))
-        require(!Files.exists(dest.toPath(), LinkOption.NOFOLLOW_LINKS)) { "Đã có $name. Hãy chọn tên khác." }
+        requireUser(!Files.exists(dest.toPath(), LinkOption.NOFOLLOW_LINKS)) { "Đã có $name. Hãy chọn tên khác." }
         return dest
     }
 
@@ -37,13 +37,13 @@ class LocalFiles(root: File, private val checkRunning: () -> Unit = {}) {
         val src = checked(source)
         val safe = ZipCore.safeName(name)
         val parent = src.parentFile!!
-        require(checked(parent, true).isDirectory) { "Thư mục không còn tồn tại" }
+        requireUser(checked(parent, true).isDirectory) { "Thư mục không còn tồn tại" }
         if (src.name == safe) return src
         if (src.name.equals(safe, ignoreCase = true)) {
             val dest = checked(File(parent, safe))
             val destExists = Files.exists(dest.toPath(), LinkOption.NOFOLLOW_LINKS)
             if (destExists && !Files.isSameFile(src.toPath(), dest.toPath())) {
-                throw IllegalArgumentException("Đã có $name. Hãy chọn tên khác.")
+                throw UserInputException("Đã có $name. Hãy chọn tên khác.")
             }
             var temp = File(parent, ".hdzip-ren-${UUID.randomUUID()}")
             while (Files.exists(temp.toPath(), LinkOption.NOFOLLOW_LINKS)) {
@@ -54,7 +54,13 @@ class LocalFiles(root: File, private val checkRunning: () -> Unit = {}) {
             try {
                 Files.move(temp.toPath(), dest.toPath())
             } catch (failure: Throwable) {
-                runCatching { Files.move(temp.toPath(), src.toPath()) }
+                val restored = runCatching { Files.move(temp.toPath(), src.toPath()) }.isSuccess
+                if (!restored) {
+                    throw UserFacingException(
+                        "Đổi tên thất bại và không thể khôi phục tên gốc. Hãy kiểm tra tệp tạm ${temp.name}.",
+                        failure
+                    )
+                }
                 throw failure
             }
             return dest
@@ -64,7 +70,7 @@ class LocalFiles(root: File, private val checkRunning: () -> Unit = {}) {
         return dest
     }
 
-    private fun children(dir: File) = dir.listFiles() ?: throw IOException("Không đọc được ${dir.name}")
+    private fun children(dir: File) = dir.listFiles() ?: throw UserFacingException("Không đọc được ${dir.name}")
 
     private fun verifyDeletable(file: File, cancellable: Boolean) {
         if (cancellable) checkRunning()
@@ -88,13 +94,13 @@ class LocalFiles(root: File, private val checkRunning: () -> Unit = {}) {
     }
 
     fun transfer(sources: List<File>, parent: File, move: Boolean, progress: (Long) -> Unit) {
-        require(sources.isNotEmpty() && sources.map { it.name.lowercase() }.distinct().size == sources.size) {
+        requireUser(sources.isNotEmpty() && sources.map { it.name.lowercase() }.distinct().size == sources.size) {
             "Danh sách nguồn không hợp lệ hoặc trùng tên"
         }
         val targets = sources.map { source ->
-            require(checked(source).exists()) { "Không còn ${source.name}" }
+            requireUser(checked(source).exists()) { "Không còn ${source.name}" }
             val dest = vacant(parent, source.name)
-            require(!dest.toPath().startsWith(source.toPath())) { "Không thể dán vào thư mục con của chính nó" }
+            requireUser(!dest.toPath().startsWith(source.toPath())) { "Không thể dán vào thư mục con của chính nó" }
             dest
         }
         var bytes = 0L
@@ -109,7 +115,7 @@ class LocalFiles(root: File, private val checkRunning: () -> Unit = {}) {
                 created.add(dest)
                 children(src).forEach { copy(it, File(dest, it.name)) }
             } else {
-                require(src.isFile) { "Không thể sao chép ${src.name}" }
+                requireUser(src.isFile) { "Không thể sao chép ${src.name}" }
                 val start = bytes
                 val length = src.length()
                 Files.newInputStream(src.toPath()).use { input ->
@@ -125,7 +131,7 @@ class LocalFiles(root: File, private val checkRunning: () -> Unit = {}) {
                         }
                     }
                 }
-                check(bytes - start == length && dest.length() == length) { "Bản sao chưa đầy đủ" }
+                checkUser(bytes - start == length && dest.length() == length) { "Bản sao chưa đầy đủ" }
             }
         }
         val moved = mutableListOf<Pair<File,File>>()
@@ -145,9 +151,18 @@ class LocalFiles(root: File, private val checkRunning: () -> Unit = {}) {
                 } else copy(src, dest)
             }
         } catch (failure: Throwable) {
-            created.asReversed().forEach { runCatching { Files.deleteIfExists(checked(it).toPath()) } }
+            var rollbackFailed = false
+            created.asReversed().forEach {
+                if (runCatching { Files.deleteIfExists(checked(it).toPath()) }.isFailure) rollbackFailed = true
+            }
             moved.asReversed().forEach { (src, dest) ->
-                runCatching { Files.move(checked(dest).toPath(), checked(src).toPath()) }
+                if (runCatching { Files.move(checked(dest).toPath(), checked(src).toPath()) }.isFailure) rollbackFailed = true
+            }
+            if (rollbackFailed) {
+                throw UserFacingException(
+                    "Thao tác bị gián đoạn và không thể hoàn tác đầy đủ. Hãy kiểm tra lại thư mục nguồn và đích.",
+                    failure
+                )
             }
             throw failure
         }

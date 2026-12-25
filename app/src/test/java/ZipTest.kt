@@ -426,4 +426,161 @@ class ZipTest {
             assertTrue(ex.message.orEmpty().contains("Mật khẩu"))
         }
     }
+
+    @Test fun classifyErrorsViaReal7zzStderrAndKeepProgress() {
+        val src=tmp.newFolder("err-src")
+        val bigData=ByteArray(4*1024*1024) { ((it*31) % 251).toByte() }
+        File(src, "data.bin").writeBytes(bigData)
+
+        // Encrypted 7Z (-mhe=on): wrong password vs empty password
+        val enc7z=File(tmp.root, "enc.7z")
+        engine.pack(src, enc7z, "7z", "secret7z".toCharArray())
+        val wrong7z=assertThrows(UserFacingException::class.java) {
+            engine.list(enc7z, "wrong".toCharArray(), tmp.root)
+        }
+        assertTrue("Expected wrong-password message, got: ${wrong7z.userMessage}",
+            wrong7z.userMessage.contains("Sai mật khẩu"))
+        assertFalse(wrong7z.userMessage.contains(tmp.root.path))
+
+        val empty7z=assertThrows(UserFacingException::class.java) {
+            engine.list(enc7z, charArrayOf(), tmp.root)
+        }
+        assertTrue("Expected password-protected message, got: ${empty7z.userMessage}",
+            empty7z.userMessage.contains("mật khẩu", ignoreCase=true))
+        assertFalse(empty7z.userMessage.contains(tmp.root.path))
+
+        // Encrypted ZIP (-mem=AES256): wrong password on read/unpack
+        val encZip=File(tmp.root, "enc.zip")
+        engine.pack(src, encZip, "zip", "secretzip".toCharArray())
+        val zipEntry=engine.list(encZip, "secretzip".toCharArray(), tmp.root).single()
+        val wrongZipRead=assertThrows(UserFacingException::class.java) {
+            engine.read(encZip, zipEntry, ByteArrayOutputStream(), "wrong".toCharArray(), tmp.root)
+        }
+        assertTrue("Expected wrong-password message, got: ${wrongZipRead.userMessage}",
+            wrongZipRead.userMessage.contains("Sai mật khẩu"))
+        assertFalse(wrongZipRead.userMessage.contains(tmp.root.path))
+
+        val wrongZipUnpack=assertThrows(UserFacingException::class.java) {
+            engine.unpack(encZip, File(tmp.root, "bad-zip-out"), "wrong".toCharArray())
+        }
+        assertTrue("Expected wrong-password message, got: ${wrongZipUnpack.userMessage}",
+            wrongZipUnpack.userMessage.contains("Sai mật khẩu"))
+        assertFalse(wrongZipUnpack.userMessage.contains(tmp.root.path))
+
+        // Corrupt / non-archive file must NOT report wrong password or leak path
+        val badZip=tmp.newFile("corrupt.zip").apply { writeBytes(payload) }
+        val badEx=assertThrows(UserFacingException::class.java) {
+            engine.list(badZip, charArrayOf(), tmp.root)
+        }
+        assertFalse("Should not blame password: ${badEx.userMessage}",
+            badEx.userMessage.contains("Sai mật khẩu"))
+        assertTrue("Expected corrupt/unsupported message, got: ${badEx.userMessage}",
+            badEx.userMessage.contains("bị hỏng") || badEx.userMessage.contains("chưa được hỗ trợ"))
+        assertFalse(badEx.userMessage.contains(tmp.root.path))
+
+        // Corrupted encrypted ZIP payload with valid password
+        val damaged=File(tmp.root, "damaged-enc.zip")
+        val bytes=encZip.readBytes()
+        val mid=bytes.size/2
+        bytes[mid]=(bytes[mid].toInt() xor 0xFF).toByte()
+        bytes[mid+1]=(bytes[mid+1].toInt() xor 0xAA).toByte()
+        damaged.writeBytes(bytes)
+        val dmgEntry=engine.list(damaged, "secretzip".toCharArray(), tmp.root).single()
+        val dmgEx=assertThrows(UserFacingException::class.java) {
+            engine.read(damaged, dmgEntry, ByteArrayOutputStream(), "secretzip".toCharArray(), tmp.root)
+        }
+        assertTrue("Expected password/data error message, got: ${dmgEx.userMessage}",
+            dmgEx.userMessage.contains("Sai mật khẩu") || dmgEx.userMessage.contains("bị hỏng"))
+        assertFalse(dmgEx.userMessage.contains(tmp.root.path))
+
+        // Normal extraction/compression still delivers progress % without deadlock
+        val seenPercents=java.util.Collections.synchronizedList(mutableListOf<Int>())
+        val progressEngine=ZipCore(File(requireNotNull(System.getenv("HDZIP_TEST_ENGINE")))) { false }
+        progressEngine.percent={ seenPercents.add(it) }
+        val normalOut=File(tmp.root, "progress-out")
+        progressEngine.unpack(encZip, normalOut, "secretzip".toCharArray())
+        assertArrayEquals(bigData, File(normalOut, "data.bin").readBytes())
+        assertTrue("Expected at least one progress percentage in 1..100, got $seenPercents",
+            seenPercents.any { it in 1..100 })
+    }
+
+    @Test fun cancelWithBlockedSourceStreamDoesNotHang() {
+        val entered=java.util.concurrent.CountDownLatch(1)
+        val release=java.util.concurrent.CountDownLatch(1)
+        val stopped=java.util.concurrent.atomic.AtomicBoolean(false)
+        val workDir=tmp.newFolder("cancel-src")
+        val archive=File(tmp.root, "cancel.zip")
+        val blocked=object:InputStream() {
+            override fun read():Int = read(ByteArray(1), 0, 1)
+            override fun read(b:ByteArray, off:Int, len:Int):Int {
+                entered.countDown()
+                val deadline=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
+                while(System.nanoTime()<deadline) {
+                    try {
+                        if(release.await(100, java.util.concurrent.TimeUnit.MILLISECONDS)) break
+                    } catch(_:InterruptedException) {
+                        // Deliberately ignore interrupt to simulate a stuck SAF binder stream.
+                    }
+                }
+                return -1
+            }
+            override fun close() {
+                // Deliberately ignore close() to verify bounded join timeout.
+            }
+        }
+        val cancelEngine=ZipCore(File(requireNotNull(System.getenv("HDZIP_TEST_ENGINE")))) { stopped.get() }
+        val startNs=System.nanoTime()
+        try {
+            val flipper=kotlin.concurrent.thread(isDaemon=true) {
+                entered.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                Thread.sleep(150)
+                stopped.set(true)
+            }
+            assertThrows(java.util.concurrent.CancellationException::class.java) {
+                cancelEngine.create(
+                    workDir, archive, Options("zip", 1), charArrayOf(),
+                    "blocked.bin" to blocked, ByteArrayOutputStream()
+                )
+            }
+            val elapsedMs=java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs)
+            assertTrue("Cancel hung too long: ${elapsedMs}ms", elapsedMs<5000L)
+            flipper.join(1000)
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test fun formatUserErrorNeverLeaksInternalPaths() {
+        val leaked=listOf(
+            "/data/user/0/",
+            "/data/data/",
+            "/storage/emulated/",
+            "hdzip-123",
+            "Failed requirement",
+            "long overflow",
+            "ENOSPC"
+        )
+        val cases=listOf<Throwable>(
+            java.nio.file.NoSuchFileException("/data/user/0/net.trinhdao.hdzip/cache/hdzip-123/out/a"),
+            java.nio.file.AccessDeniedException("/storage/emulated/0/Android/data/x"),
+            SecurityException("/data/data/net.trinhdao.hdzip/files/secret"),
+            IllegalArgumentException("Failed requirement."),
+            ArithmeticException("long overflow"),
+            IOException("/data/user/0/net.trinhdao.hdzip/cache/hdzip-123: ENOSPC"),
+            OutOfMemoryError("Java heap space"),
+            UserFacingException("Lỗi ở /data/user/0/net.trinhdao.hdzip/cache/hdzip-123/a.zip"),
+            UserInputException("Tên không hợp lệ hoặc quá dài")
+        )
+        for(err in cases) {
+            val msg=formatUserError(err)
+            assertTrue("Message must not be blank for $err", msg.isNotBlank())
+            for(marker in leaked) {
+                assertFalse("Message '$msg' leaked '$marker' for $err", msg.contains(marker, ignoreCase=true))
+            }
+        }
+        assertEquals("Tên không hợp lệ hoặc quá dài", formatUserError(UserInputException("Tên không hợp lệ hoặc quá dài")))
+        assertEquals("Đã hủy", formatUserError(java.util.concurrent.CancellationException("cancelled")))
+        assertEquals("Không có quyền truy cập tệp hoặc thư mục", formatUserError(SecurityException("denied")))
+        assertEquals("Không đủ dung lượng trống để hoàn tất", formatUserError(IOException("write failed: ENOSPC")))
+    }
 }

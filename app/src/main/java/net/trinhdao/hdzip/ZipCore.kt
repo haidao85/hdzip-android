@@ -8,10 +8,72 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
+import java.util.Locale
 import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
+
+interface UserFacingError {
+    val userMessage: String
+}
+
+open class UserFacingException(
+    override val userMessage: String,
+    cause: Throwable? = null
+) : IOException(userMessage, cause), UserFacingError
+
+class UserInputException(
+    override val userMessage: String,
+    cause: Throwable? = null
+) : IllegalArgumentException(userMessage, cause), UserFacingError
+
+internal inline fun requireUser(value: Boolean, lazyMessage: () -> String) {
+    if (!value) throw UserInputException(lazyMessage())
+}
+
+internal inline fun checkUser(value: Boolean, lazyMessage: () -> String) {
+    if (!value) throw UserFacingException(lazyMessage())
+}
+
+private val INTERNAL_PATH_MARKERS = listOf(
+    "/data/user/",
+    "/data/data/",
+    "/data/app/",
+    "/proc/",
+    "/storage/emulated/",
+    "cache/hdzip-"
+)
+
+private fun containsInternalPath(text: String): Boolean {
+    val lower = text.lowercase(Locale.ROOT)
+    return INTERNAL_PATH_MARKERS.any { it in lower }
+}
+
+fun formatUserError(t: Throwable, fallback: String = "Không hoàn tất được tác vụ"): String = when (t) {
+    is UserFacingError -> t.userMessage.trim().takeIf { it.isNotEmpty() && !containsInternalPath(it) } ?: fallback
+    is CancellationException -> "Đã hủy"
+    is OutOfMemoryError -> "Không đủ RAM để xử lý. Hãy giảm mức nén hoặc đóng ứng dụng khác."
+    is java.nio.file.NoSuchFileException, is FileNotFoundException -> "Tệp hoặc thư mục không còn tồn tại"
+    is java.nio.file.AccessDeniedException, is SecurityException -> "Không có quyền truy cập tệp hoặc thư mục"
+    is java.nio.file.FileAlreadyExistsException -> "Tệp hoặc thư mục đã tồn tại"
+    is java.nio.file.DirectoryNotEmptyException -> "Thư mục đích không trống"
+    is ArithmeticException -> "Dung lượng dữ liệu vượt quá giới hạn hỗ trợ"
+    is IOException -> {
+        val m = t.message.orEmpty().lowercase(Locale.ROOT)
+        when {
+            "enospc" in m || "no space left" in m || "not enough space" in m -> "Không đủ dung lượng trống để hoàn tất"
+            "erofs" in m || "read-only file system" in m -> "Bộ nhớ đang ở chế độ chỉ đọc"
+            "enametoolong" in m -> "Tên hoặc đường dẫn tệp quá dài"
+            "eacces" in m || "eperm" in m || "permission denied" in m -> "Không có quyền truy cập tệp hoặc thư mục"
+            else -> (t.cause as? UserFacingError)
+                ?.userMessage?.trim()
+                ?.takeIf { it.isNotEmpty() && !containsInternalPath(it) }
+                ?: fallback
+        }
+    }
+    else -> fallback
+}
 
 data class Member(val path:String, val size:Long?, val folder:Boolean=false, val stream:Boolean=false)
 data class Options(val format:String="zip", val level:Int=1, val threads:Int=0) {
@@ -46,7 +108,7 @@ private class BoundedInputStream(
         if(n>0) {
             onCheck()
             count+=n
-            require(count<=limit) { "Danh sách quá lớn để duyệt" }
+            requireUser(count<=limit) { "Danh sách quá lớn để duyệt" }
         }
     }
     override fun read():Int {
@@ -72,6 +134,8 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
         const val RESERVE=128L*1024*1024
         const val MAX_ITEMS=100000
         const val MAX_LISTING_BYTES=32L*1024*1024
+        private const val MAX_STDERR_CHARS=16*1024
+        private const val MAX_STDERR_LINE=4096
         private val TRACKED_KEYS=setOf(
             "Path","Size","Folder","Attributes","Mode",
             "Symbolic Link","Hard Link","Link","Copy Link","Comment","Alternate Stream"
@@ -88,14 +152,35 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
         private val POSIX_ANY_MODE=Regex("^.[rwxstST\\-]{9}$")
         private val HEX8=Regex("^[0-9a-fA-F]{8}$")
 
+        fun classifyExitError(exitCode:Int, stderr:String, passwordEmpty:Boolean=false):String {
+            if(exitCode==8) return "Không đủ RAM. Hãy giảm mức nén hoặc số luồng."
+            val s=stderr.lowercase(Locale.ROOT)
+            return when {
+                "data error in encrypted file" in s -> "Sai mật khẩu hoặc dữ liệu nén bị hỏng."
+                "wrong password" in s || "cannot open encrypted archive" in s -> "Sai mật khẩu hoặc tệp nén được bảo vệ bằng mật khẩu."
+                exitCode==255 && "break signaled" in s && passwordEmpty -> "Tệp nén được bảo vệ bằng mật khẩu. Hãy nhập mật khẩu."
+                "no space left" in s || "not enough space" in s || "can not write" in s || "disk full" in s ->
+                    "Không đủ dung lượng trống để hoàn tất."
+                "unsupported method" in s -> "Tệp nén sử dụng phương thức nén chưa được hỗ trợ."
+                "cannot open the file as" in s || "can not open the file as" in s || "is not archive" in s ||
+                    "headers error" in s || "unexpected end of archive" in s ->
+                    "Tệp nén bị hỏng hoặc định dạng chưa được hỗ trợ."
+                "data error" in s || "crc failed" in s || "unexpected end of data" in s ->
+                    "Dữ liệu bên trong tệp nén bị hỏng hoặc chưa đầy đủ."
+                "cannot open file" in s || "can not open file" in s || "no such file" in s ->
+                    "Không thể mở tệp nguồn để xử lý."
+                else -> "7-Zip báo lỗi $exitCode. Kiểm tra mật khẩu, tệp nguồn và dung lượng trống."
+            }
+        }
+
         fun safeName(name:String):String {
-            require(name.isNotBlank() && name!="." && name!=".." && name.toByteArray(Charsets.UTF_8).size<=255 &&
+            requireUser(name.isNotBlank() && name!="." && name!=".." && name.toByteArray(Charsets.UTF_8).size<=255 &&
                 name.none { it in "/\\:" || it.isISOControl() }) { "Tên không hợp lệ hoặc quá dài" }
             return name
         }
         fun safePath(path:String):String {
             val parts=path.split('/')
-            require(parts.size<=48) { "Quá nhiều cấp thư mục" }
+            requireUser(parts.size<=48) { "Quá nhiều cấp thư mục" }
             parts.forEach { safeName(it) }
             return path
         }
@@ -132,18 +217,48 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
             if(path.first().isWhitespace() || path.last().isWhitespace()) "\"$path\"" else path
 
         private fun deleteTree(root:File) {
-            if(!Files.exists(root.toPath(), LinkOption.NOFOLLOW_LINKS)) return
+            val path=root.toPath()
+            if(!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return
+            if(Files.isSymbolicLink(path)) {
+                runCatching { Files.deleteIfExists(path) }
+                return
+            }
             runCatching {
-                Files.walkFileTree(root.toPath(), object:SimpleFileVisitor<Path>() {
+                val f=path.toFile()
+                f.setReadable(true, true)
+                f.setWritable(true, true)
+                if(Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) f.setExecutable(true, true)
+            }
+            runCatching {
+                Files.walkFileTree(path, object:SimpleFileVisitor<Path>() {
+                    override fun preVisitDirectory(d:Path, a:BasicFileAttributes):FileVisitResult {
+                        runCatching {
+                            val dir=d.toFile()
+                            dir.setReadable(true, true)
+                            dir.setWritable(true, true)
+                            dir.setExecutable(true, true)
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
                     override fun visitFile(f:Path, a:BasicFileAttributes):FileVisitResult {
+                        if(!a.isSymbolicLink) runCatching { f.toFile().setWritable(true, true) }
                         runCatching { Files.deleteIfExists(f) }
                         return FileVisitResult.CONTINUE
                     }
                     override fun postVisitDirectory(d:Path, e:IOException?):FileVisitResult {
-                        runCatching { Files.deleteIfExists(d) }
+                        runCatching { d.toFile().setWritable(true, true); Files.deleteIfExists(d) }
                         return FileVisitResult.CONTINUE
                     }
                     override fun visitFileFailed(f:Path, exc:IOException?):FileVisitResult {
+                        runCatching {
+                            if(!Files.isSymbolicLink(f)) {
+                                val file=f.toFile()
+                                file.setReadable(true, true)
+                                file.setWritable(true, true)
+                                if(Files.isDirectory(f, LinkOption.NOFOLLOW_LINKS)) file.setExecutable(true, true)
+                            }
+                            Files.deleteIfExists(f)
+                        }
                         return FileVisitResult.CONTINUE
                     }
                 })
@@ -170,29 +285,29 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
                 val attr=fields["Attributes"].orEmpty().trim()
                 val mode=fields["Mode"]
                 // Check link/special fields before Size so trailing blocks cannot be silently skipped.
-                require(!isUnsafeLinkOrSpecial(fields, attr, mode)) {
+                requireUser(!isUnsafeLinkOrSpecial(fields, attr, mode)) {
                     "Không hỗ trợ liên kết hoặc tệp đặc biệt trong tệp nén"
                 }
-                require("Size" in fields) { "Danh sách tệp không hợp lệ" }
+                requireUser("Size" in fields) { "Danh sách tệp không hợp lệ" }
                 val folder=isFolderAttr(fields, attr, mode)
                 val path=safePath((fields["Path"] ?: fallback).removeSuffix("/"))
                 val lower=path.lowercase()
-                require(seen.add(lower) && seen.size<=MAX_ITEMS) { "Trùng tên hoặc quá 100.000 mục" }
+                requireUser(seen.add(lower) && seen.size<=MAX_ITEMS) { "Trùng tên hoặc quá 100.000 mục" }
                 if(folder) {
-                    require(lower !in filePaths) { "Trùng tên tệp và thư mục trong tệp nén" }
+                    requireUser(lower !in filePaths) { "Trùng tên tệp và thư mục trong tệp nén" }
                     dirPrefixes.add(lower)
                 } else {
-                    require(lower !in dirPrefixes) { "Trùng tên tệp và thư mục trong tệp nén" }
+                    requireUser(lower !in dirPrefixes) { "Trùng tên tệp và thư mục trong tệp nén" }
                     filePaths.add(lower)
                 }
                 var slash=lower.indexOf('/')
                 while(slash>0) {
                     val prefix=lower.substring(0, slash)
-                    require(prefix !in filePaths) { "Trùng tên tệp và thư mục trong tệp nén" }
+                    requireUser(prefix !in filePaths) { "Trùng tên tệp và thư mục trong tệp nén" }
                     dirPrefixes.add(prefix)
                     slash=lower.indexOf('/', slash+1)
                 }
-                val size=fields.getValue("Size").ifBlank { null }?.let { it.toLong().also { n->require(n>=0) } }
+                val size=fields.getValue("Size").ifBlank { null }?.let { it.toLong().also { n->requireUser(n>=0) { "Kích thước tệp không hợp lệ" } } }
                 result.add(Member(path,size,folder,"Path" !in fields))
                 fields.clear()
                 hasBlockContent=false
@@ -206,23 +321,23 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
                 hasBlockContent=true
                 val i=line.indexOf(" = ")
                 if(i<1) {
-                    require(inComment) { "Tên tệp có ký tự xuống dòng" }
+                    requireUser(inComment) { "Tên tệp có ký tự xuống dòng" }
                     continue
                 }
                 val k=line.take(i)
                 val v=line.drop(i+3)
                 if(k=="Comment") {
-                    require(fields.put(k, v)==null) { "Thông tin tệp không rõ ràng" }
+                    requireUser(fields.put(k, v)==null) { "Thông tin tệp không rõ ràng" }
                     inComment=true
                 } else if(k in TRACKED_KEYS) {
-                    require(fields.put(k, v)==null) { "Thông tin tệp không rõ ràng" }
+                    requireUser(fields.put(k, v)==null) { "Thông tin tệp không rõ ràng" }
                     inComment=false
                 } else if(k in KNOWN_POST_KEYS) {
                     inComment=false
                 }
             }
             flush()
-            if(!allowEmpty) require(result.isNotEmpty()) { "Tệp nén rỗng hoặc chưa được hỗ trợ" }
+            if(!allowEmpty) requireUser(result.isNotEmpty()) { "Tệp nén rỗng hoặc chưa được hỗ trợ" }
             return result
         }
     }
@@ -233,26 +348,26 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
         var total=0L
         fun visit(dir:File, depth:Int) {
             check()
-            require(depth<=48) { "Quá nhiều cấp thư mục" }
-            for(f in dir.listFiles() ?: throw IOException("Không đọc được thư mục")) {
+            requireUser(depth<=48) { "Quá nhiều cấp thư mục" }
+            for(f in dir.listFiles() ?: throw UserFacingException("Không đọc được thư mục")) {
                 check()
                 val p=f.toPath()
                 if(!checkLimitOnly) safeName(f.name)
-                require(++count<=MAX_ITEMS && !Files.isSymbolicLink(p)) { "Quá nhiều tệp hoặc chứa liên kết" }
+                requireUser(++count<=MAX_ITEMS && !Files.isSymbolicLink(p)) { "Quá nhiều tệp hoặc chứa liên kết" }
                 if(f.isDirectory) {
                     visit(f, depth+1)
                 } else {
                     val attrs=Files.readAttributes(p, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-                    require(attrs.isRegularFile) { "Tệp không hợp lệ hoặc chứa liên kết" }
+                    requireUser(attrs.isRegularFile) { "Tệp không hợp lệ hoặc chứa liên kết" }
                     if(!checkLimitOnly) {
                         val nlink=runCatching {
                             Files.getAttribute(p, "unix:nlink", LinkOption.NOFOLLOW_LINKS) as? Int ?: 1
                         }.getOrDefault(1)
-                        require(nlink<=1) { "Quá nhiều tệp hoặc chứa liên kết" }
+                        requireUser(nlink<=1) { "Quá nhiều tệp hoặc chứa liên kết" }
                     }
                     val len=attrs.size()
                     if(maxTotalBytes!=null) {
-                        require(len<=maxTotalBytes-total) { "Dữ liệu giải nén vượt quá giới hạn dung lượng cho phép" }
+                        requireUser(len<=maxTotalBytes-total) { "Dữ liệu giải nén vượt quá giới hạn dung lượng cho phép" }
                     }
                     total+=len
                 }
@@ -271,18 +386,19 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
                     dest:OutputStream?=null, listing:Boolean=false, tmpDir:File=dir,
                     onStdout:((InputStream)->Unit)?=null) {
         check()
-        require(binary.canExecute()) { "Không thể chạy 7-Zip ARM64" }
-        require(password.none { it=='\n' || it=='\r' || it=='\u0000' }) {
+        requireUser(binary.canExecute()) { "Không thể chạy 7-Zip ARM64" }
+        requireUser(password.none { it=='\n' || it=='\r' || it=='\u0000' }) {
             "Mật khẩu không được chứa ký tự xuống dòng hoặc ký tự rỗng"
         }
         require(source==null || password.isEmpty())
-        val cmd=listOf(binary.absolutePath,if(listing) "-bso1" else "-bso0","-bse0",
+        val cmd=listOf(binary.absolutePath,if(listing) "-bso1" else "-bso0","-bse2",
             if(listing) "-bsp0" else "-bsp2","-sccUTF-8") + args
         val pb=ProcessBuilder(cmd).directory(dir)
         pb.environment()["LANG"]="C.UTF-8"
         pb.environment()["TMPDIR"]=tmpDir.absolutePath
         val child=pb.start()
         val problem=AtomicReference<Throwable?>()
+        val errBuf=StringBuilder()
         fun worker(task:()->Unit)=thread(isDaemon=true) {
             try { task() } catch(t:Throwable) {
                 problem.compareAndSet(null,t)
@@ -336,7 +452,7 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
                         val len=stream.read(buf)
                         if(len<0) break
                         n+=len
-                        if(listing) require(n<=MAX_LISTING_BYTES) { "Danh sách quá lớn để duyệt" }
+                        if(listing) requireUser(n<=MAX_LISTING_BYTES) { "Danh sách quá lớn để duyệt" }
                         dest?.write(buf,0,len)
                     }
                 }
@@ -345,25 +461,81 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
         val updates=worker {
             child.errorStream.buffered().use {
                 var value=0
+                val lineBuf=StringBuilder()
+                fun flushLine() {
+                    val line=lineBuf.toString().trim()
+                    lineBuf.setLength(0)
+                    if(line.isNotEmpty() && errBuf.length<MAX_STDERR_CHARS) {
+                        val remain=MAX_STDERR_CHARS-errBuf.length
+                        if(errBuf.isNotEmpty() && remain>1) errBuf.append('\n')
+                        val take=minOf(line.length, (MAX_STDERR_CHARS-errBuf.length).coerceAtLeast(0))
+                        if(take>0) errBuf.append(line, 0, take)
+                    }
+                }
                 while(true) {
+                    if(stopped()) break
                     val c=it.read()
                     if(c<0) break
                     if(c==37 && value in 1..100) percent(value)
                     value=if(c in 48..57) (value*10+c-48).coerceAtMost(1000) else 0
+                    when {
+                        c==8 -> if(lineBuf.isNotEmpty()) lineBuf.setLength(lineBuf.length-1)
+                        c==13 -> lineBuf.setLength(0)
+                        c==10 -> flushLine()
+                        c in 32..126 -> if(lineBuf.length<MAX_STDERR_LINE) lineBuf.append(c.toChar())
+                    }
+                }
+                flushLine()
+            }
+        }
+        var completedNormally=false
+        try {
+            while(!child.waitFor(100,TimeUnit.MILLISECONDS)) { check(); watch() }
+            completedNormally=true
+        } finally {
+            if(child.isAlive) {
+                child.destroyForcibly()
+                child.waitFor(2,TimeUnit.SECONDS)
+            }
+            val failedExit=completedNormally && !child.isAlive && runCatching { child.exitValue()!=0 }.getOrDefault(true)
+            if(completedNormally && !failedExit && !stopped() && problem.get()==null) {
+                while(send.isAlive || receive.isAlive || updates.isAlive) {
+                    if(stopped() || problem.get()!=null) break
+                    if(send.isAlive) send.join(100)
+                    if(receive.isAlive) receive.join(100)
+                    if(updates.isAlive) updates.join(100)
+                }
+            } else if(completedNormally && failedExit && !stopped() && problem.get()==null) {
+                updates.join(1500)
+                receive.join(1500)
+                if(send.isAlive) {
+                    runCatching { child.outputStream.close() }
+                    runCatching { source?.close() }
+                    send.interrupt()
+                    send.join(1000)
+                }
+            }
+            if(!completedNormally || stopped() || problem.get()!=null ||
+                send.isAlive || receive.isAlive || updates.isAlive) {
+                runCatching { child.outputStream.close() }
+                runCatching { child.inputStream.close() }
+                runCatching { child.errorStream.close() }
+                runCatching { source?.close() }
+                send.interrupt()
+                receive.interrupt()
+                updates.interrupt()
+                val deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(1500)
+                for(t in listOf(send,receive,updates)) {
+                    if(!t.isAlive) continue
+                    val leftMs=((deadline-System.nanoTime())/1_000_000L).coerceAtLeast(1L)
+                    t.join(leftMs)
                 }
             }
         }
-        try {
-            while(!child.waitFor(100,TimeUnit.MILLISECONDS)) { check(); watch() }
-        } finally {
-            if(child.isAlive) { child.destroyForcibly(); child.waitFor() }
-            send.join(); receive.join(); updates.join()
-        }
         check()
         problem.get()?.let { throw it }
-        if(child.exitValue()!=0) throw IOException(
-            if(child.exitValue()==8) "Không đủ RAM. Hãy giảm mức nén hoặc số luồng."
-            else "7-Zip báo lỗi ${child.exitValue()}. Kiểm tra mật khẩu, tệp nguồn và dung lượng trống."
+        if(child.exitValue()!=0) throw UserFacingException(
+            classifyExitError(child.exitValue(), errBuf.toString(), password.isEmpty())
         )
     }
 
@@ -373,7 +545,7 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
         run(work, listOf("l","-slt","-ba","--",archive.absolutePath), secret, listing=true, onStdout={ stream ->
             parsed=parse(BufferedReader(InputStreamReader(stream, Charsets.UTF_8)), fallback, allowEmpty=true)
         })
-        require(parsed.isNotEmpty()) { "Tệp nén rỗng hoặc chưa được hỗ trợ" }
+        requireUser(parsed.isNotEmpty()) { "Tệp nén rỗng hoặc chưa được hỗ trợ" }
         return if(archive.extension.lowercase() in listOf("gz","bz2","xz") && parsed.size==1)
             listOf(parsed.single().copy(stream=true)) else parsed
     }
@@ -384,8 +556,8 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
     fun create(input:File,archive:File,opt:Options,password:CharArray,
                single:Pair<String,InputStream>?=null, dest:OutputStream?=null) {
         require(opt.format in Options.formats && opt.level in listOf(0,1,3,5,7,9))
-        require(password.isEmpty() || opt.supportsPassword) { "Định dạng không hỗ trợ mật khẩu" }
-        require(opt.format!="zip" || password.all { it.code in 32..126 }) { "Mật khẩu ZIP cần ký tự ASCII. Hãy chọn 7Z." }
+        requireUser(password.isEmpty() || opt.supportsPassword) { "Định dạng không hỗ trợ mật khẩu" }
+        requireUser(opt.format!="zip" || password.all { it.code in 32..126 }) { "Mật khẩu ZIP cần ký tự ASCII. Hãy chọn 7Z." }
         require(dest==null || opt.writableStream)
         require(single==null || (!opt.compound && opt.format!="tar" && password.isEmpty()))
         if(single==null) inspect(input)
@@ -417,7 +589,7 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
         } finally {
             deleteTree(tmpDir)
         }
-        if(dest==null) require(archive.isFile && archive.length()>0) { "Không tạo được tệp nén" }
+        if(dest==null) requireUser(archive.isFile && archive.length()>0) { "Không tạo được tệp nén" }
     }
 
     fun read(archive:File, entry:Member, dest:OutputStream, password:CharArray, work:File,
@@ -432,8 +604,8 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
             override fun write(b:Int) = write(byteArrayOf(b.toByte()),0,1)
             override fun write(b:ByteArray,off:Int,len:Int) {
                 count+=len
-                if(entry.size!=null && count>entry.size) throw IOException("Kích thước giải nén không khớp")
-                if(maxBytes!=null && count>maxBytes) throw IOException("Dữ liệu giải nén vượt quá giới hạn dung lượng cho phép")
+                if(entry.size!=null && count>entry.size) throw UserFacingException("Kích thước giải nén không khớp")
+                if(maxBytes!=null && count>maxBytes) throw UserFacingException("Dữ liệu giải nén vượt quá giới hạn dung lượng cho phép")
                 dest.write(b,off,len)
                 onRead(count)
                 if(onChunk!=null) {
@@ -445,7 +617,7 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
                 }
             }
         })
-        if(entry.size!=null && count!=entry.size) throw IOException("Dữ liệu giải nén chưa đầy đủ")
+        if(entry.size!=null && count!=entry.size) throw UserFacingException("Dữ liệu giải nén chưa đầy đủ")
         return count
     }
 
@@ -455,7 +627,7 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
         if(selected==null) {
             list(archive, password, work)
         }
-        require(output.mkdir()) { "Không tạo được thư mục tạm" }
+        requireUser(output.mkdir()) { "Không tạo được thư mục tạm" }
         val args=mutableListOf("x","-y","-aou","-spd","-ssc","-snl-","-snh-","-snld0","-o${output.absolutePath}")
         val list=File(work,"selection.txt")
         val prevWatch=watch
@@ -493,16 +665,16 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
                         val rel=safePath(entry.path)
                         val destFile=File(output, rel)
                         val parentDir=destFile.parentFile ?: output
-                        if(!parentDir.exists()) check(parentDir.mkdirs() || parentDir.isDirectory) {
+                        if(!parentDir.exists()) checkUser(parentDir.mkdirs() || parentDir.isDirectory) {
                             "Không tạo được thư mục tạm"
                         }
-                        require(parentDir.canonicalFile.toPath().startsWith(outCanon)) {
+                        requireUser(parentDir.canonicalFile.toPath().startsWith(outCanon)) {
                             "Đường dẫn hoặc liên kết không được phép"
                         }
-                        require(!Files.isSymbolicLink(destFile.toPath())) {
+                        requireUser(!Files.isSymbolicLink(destFile.toPath())) {
                             "Không hỗ trợ liên kết trong tệp nén"
                         }
-                        require(destFile.canonicalFile.toPath().startsWith(outCanon)) {
+                        requireUser(destFile.canonicalFile.toPath().startsWith(outCanon)) {
                             "Đường dẫn hoặc liên kết không được phép"
                         }
                         val remaining=maxTotalBytes?.let { (it-extractedSoFar).coerceAtLeast(0L) }
@@ -534,7 +706,7 @@ data class ExtractionPlan(val name:String, val direct:Boolean, val stripRoot:Boo
     }
     companion object {
         fun forSelection(entries:List<Member>,base:String,wrap:Boolean):ExtractionPlan {
-            require(entries.isNotEmpty()) { "Chưa chọn mục nào" }
+            requireUser(entries.isNotEmpty()) { "Chưa chọn mục nào" }
             if(!wrap) {
                 val first=entries.first()
                 val path=ZipCore.safePath(first.path)

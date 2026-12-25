@@ -9,6 +9,7 @@ import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 
 // Never infer an original file path from a name supplied by another app.
+@ConsistentCopyVisibility
 data class SourceStamp private constructor(
     val file:File,
     private val key:String,
@@ -69,7 +70,7 @@ data class SourceStamp private constructor(
         runCatching { local.checked(file)==file && capture(file)==this }.getOrDefault(false)
 
     fun removeOriginal(local:LocalFiles) {
-        require(matches(local)) { "Tệp gốc đã thay đổi. HDZip giữ lại tệp." }
+        requireUser(matches(local)) { "Tệp gốc đã thay đổi. HDZip giữ lại tệp." }
         // Never recursively delete a path that may have changed since extraction.
         Files.delete(file.toPath())
     }
