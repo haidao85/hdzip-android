@@ -332,7 +332,15 @@ class Storage(private val context:Context, private val cache:File,
         }
         return result
     }
-    fun mkdir(parent:Uri,label:String)=newFile(parent,DIR,label)
+    fun mkdir(parent:Uri,label:String):Uri =
+        if(parent.scheme=="file") Uri.fromFile(local.createFolder(file(parent),label))
+        else {
+            val safe=LocalFiles.validateFolderName(label)
+            val existing=hashSetOf<String>()
+            children(parent) { n,_,_,_,_ -> existing.add(n) }
+            LocalFiles.validateFolderName(safe,existing)
+            newFile(parent,DIR,safe)
+        }
 
     private fun scan(tree:Uri):List<InputDoc> {
         val docs=ArrayList<InputDoc>()

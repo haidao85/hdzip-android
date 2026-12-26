@@ -117,7 +117,7 @@ class MainActivity : Activity() {
     }
 
     private fun postUi(block: () -> Unit) {
-        uiHandler.post { if (!isDestroyed && !isFinishing) block() }
+        uiHandler.post { if (ui.isAlive()) block() }
     }
 
     private fun allAccess() = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
@@ -798,20 +798,46 @@ class MainActivity : Activity() {
         prefs.edit().putStringSet("favorites", paths).apply()
     }
 
+    private fun listDestinationSubdirs(target: File): List<InputDoc> {
+        val checked = storage.local.checked(target, true)
+        return storage.browse(Uri.fromFile(checked)).map { it.first }
+            .filter { it.folder && (hidden || !it.path.startsWith(".")) }
+            .sortedBy { it.path.lowercase() }
+    }
+
+    private fun syncCurrentDirIfShowing(parentDir: File) {
+        if (archive != null || !localMode) return
+        val curUri = current ?: return
+        val curPath = curUri.path ?: return
+        val same = runCatching { File(curPath).canonicalFile == parentDir.canonicalFile }.getOrDefault(false)
+        if (!same) return
+        uiBg.execute {
+            val browsed = runCatching { storage.browse(curUri) }.getOrNull() ?: return@execute
+            postUi {
+                if (archive == null && current == curUri) {
+                    disk = browsed.map { (d, time) -> Row(d.path, d.folder, d.bytes, time, d) }
+                    refresh()
+                }
+            }
+        }
+    }
+
     private fun destination(dir: File?) {
         job("Chọn nơi lưu", {
             val root = storage.local.root
             val target = if (dir == null) root else storage.local.checked(dir, true)
-            val dirs = storage.browse(Uri.fromFile(target)).map { it.first }
-                .filter { it.folder && (hidden || !it.path.startsWith(".")) }
-                .sortedBy { it.path.lowercase() }
-            Triple(root, target, dirs)
+            Triple(root, target, listDestinationSubdirs(target))
         }) { (root, target, dirs) ->
             dialogs.showDestination(
-                target = target,
-                isRoot = target == root,
-                dirs = dirs,
-                onNavigate = { destination(it) },
+                root = root,
+                initialTarget = target,
+                initialDirs = dirs,
+                loadDirs = { listDestinationSubdirs(it) },
+                createFolderIn = { parentDir, rawName ->
+                    val created = storage.local.createFolder(parentDir, rawName)
+                    created to listDestinationSubdirs(created)
+                },
+                onFolderCreated = { syncCurrentDirIfShowing(it) },
                 onPickAndroid = { chooseFolder(2) },
                 onSelect = { uri ->
                     val cb = pendingTarget; pendingTarget = null; cb?.invoke(uri)

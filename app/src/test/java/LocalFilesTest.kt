@@ -101,4 +101,55 @@ class LocalFilesTest {
             link.delete()
         }
     }
+
+    @Test fun validateFolderNameRejectsInvalidAndDuplicateNames() {
+        assertEquals("Tài liệu 2026", LocalFiles.validateFolderName("  Tài liệu 2026  "))
+        assertEquals(".hidden", LocalFiles.validateFolderName(".hidden"))
+        assertEquals("v1.0", LocalFiles.validateFolderName("v1.0"))
+
+        val invalid = listOf(
+            "", "   ", ".", "..",
+            "a/b", "a\\b", "a:b", "a\u0000b", "a\nb",
+            "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b",
+            "foo.", "é".repeat(128)
+        )
+        for (bad in invalid) {
+            assertThrows("Expected rejection for '$bad'", UserInputException::class.java) {
+                LocalFiles.validateFolderName(bad)
+            }
+        }
+
+        val existing = listOf("backup", "report.txt")
+        assertThrows(IllegalArgumentException::class.java) {
+            LocalFiles.validateFolderName("Backup", existing)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            LocalFiles.validateFolderName("REPORT.txt", existing)
+        }
+    }
+
+    @Test fun createFolderCreatesValidAndRejectsConflictsAndEscapes() {
+        val parent = tmp.newFolder("dest")
+        val first = fs.createFolder(parent, "  Ảnh gia đình  ")
+        assertTrue(first.isDirectory)
+        assertEquals("Ảnh gia đình", first.name)
+
+        val nested = fs.createFolder(first, "2026")
+        assertTrue(nested.isDirectory)
+        assertEquals(first.canonicalFile, nested.parentFile!!.canonicalFile)
+
+        File(parent, "notes").writeText("file")
+        assertThrows(IllegalArgumentException::class.java) {
+            fs.createFolder(parent, "Notes")
+        }
+
+        fs.createFolder(parent, ".cache")
+        assertThrows(IllegalArgumentException::class.java) {
+            fs.createFolder(parent, ".CACHE")
+        }
+
+        assertThrows(IllegalArgumentException::class.java) { fs.createFolder(parent, "bad*dir") }
+        assertThrows(IllegalArgumentException::class.java) { fs.createFolder(parent, "bad?dir") }
+        assertThrows(IllegalArgumentException::class.java) { fs.createFolder(parent, "../outside") }
+    }
 }

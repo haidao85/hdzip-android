@@ -5,6 +5,7 @@ import android.app.Dialog
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.text.TextUtils
@@ -22,8 +23,10 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
 import java.io.File
+import java.nio.file.FileAlreadyExistsException
 import java.util.Date
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.atomic.AtomicLong
 
 internal class AppDialogs(
     private val ui: UiKit,
@@ -135,12 +138,12 @@ internal class AppDialogs(
         val edit = ui.field("Tên thư mục")
         val form = ui.form().apply { addView(edit) }
         showFormDialog("Thư mục mới", form, "Tạo") {
-            val n = edit.text.toString().trim()
-            if (runCatching { ZipCore.safeName(n) }.isFailure) {
-                edit.error = "Tên không hợp lệ"
-                return@showFormDialog false
-            }
-            onCreate(n)
+            val safe = runCatching { LocalFiles.validateFolderName(edit.text.toString()) }
+                .getOrElse { err ->
+                    edit.error = formatUserError(err, "Tên không hợp lệ")
+                    return@showFormDialog false
+                }
+            onCreate(safe)
             true
         }
     }
@@ -200,22 +203,99 @@ internal class AppDialogs(
     }
 
     fun showDestination(
-        target: File,
-        isRoot: Boolean,
-        dirs: List<InputDoc>,
-        onNavigate: (File) -> Unit,
+        root: File,
+        initialTarget: File,
+        initialDirs: List<InputDoc>,
+        loadDirs: (File) -> List<InputDoc>,
+        createFolderIn: (File, String) -> Pair<File, List<InputDoc>>,
+        onFolderCreated: (File) -> Unit,
         onPickAndroid: () -> Unit,
         onSelect: (Uri) -> Unit,
         onCancel: () -> Unit
-    ) {
-        val names = (if (!isRoot) listOf("↑   Lên một cấp") else emptyList()) + dirs.map { it.path }
+    ) = with(ui) {
+        val rootCanonical = runCatching { root.canonicalFile }.getOrDefault(root)
+        var currentDir = initialTarget
+        var currentDirs = initialDirs
+        var items: List<InputDoc?> = emptyList()
+        var loading = false
+        val navGen = AtomicLong(0)
         var handedOff = false
-        val d = AlertDialog.Builder(activity)
-            .setTitle(if (!isRoot) target.name else "Bộ nhớ máy")
-            .setItems(names.toTypedArray()) { _, index ->
-                handedOff = true
-                onNavigate(if (!isRoot && index == 0) target.parentFile!! else File(target, names[index]))
+
+        val container = box(true)
+        val header = box(true).apply { setPadding(dp(20), dp(6), dp(20), dp(10)) }
+        val pathLabel = text("", 12, muted).apply {
+            setSingleLine(false)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.START
+        }
+        header.addView(pathLabel, -1, -2)
+
+        val newFolderBtn = text("+ Thư mục mới", 15, green, true).apply {
+            setSingleLine(false)
+            maxLines = 2
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            minHeight = dp(48)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            contentDescription = "Tạo thư mục mới trong thư mục hiện tại"
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(if (dark) 0x2246DCA9 else 0x18007859)
             }
+        }
+        header.addView(
+            newFolderBtn,
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
+        )
+        container.addView(header, -1, -2)
+        container.addView(View(activity).apply { setBackgroundColor(0x33778899) }, -1, dp(1))
+
+        val maxListHeight = (activity.resources.displayMetrics.heightPixels * 0.45f).toInt().coerceAtLeast(dp(180))
+        val listView = object : ListView(activity) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val capped = View.MeasureSpec.makeMeasureSpec(maxListHeight, View.MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, capped)
+            }
+        }.apply {
+            dividerHeight = 0
+        }
+        val adapter = object : BaseAdapter() {
+            override fun getCount(): Int = items.size
+            override fun getItem(position: Int): InputDoc? = items[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+            override fun getView(position: Int, old: View?, parent: ViewGroup): View {
+                val entry = items[position]
+                val tv = (old as? android.widget.TextView) ?: text("", 16, ink).apply {
+                    setSingleLine(false)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                    gravity = Gravity.CENTER_VERTICAL
+                    minHeight = dp(48)
+                    setPadding(dp(20), dp(10), dp(20), dp(10))
+                }
+                if (entry == null) {
+                    tv.text = "↑   Lên một cấp"
+                    tv.setTextColor(green)
+                    tv.setTypeface(null, android.graphics.Typeface.BOLD)
+                } else {
+                    tv.text = entry.path
+                    tv.setTextColor(ink)
+                    tv.setTypeface(null, android.graphics.Typeface.NORMAL)
+                }
+                return tv
+            }
+        }
+        listView.adapter = adapter
+        container.addView(listView, -1, -2)
+
+        val emptyHint = text("Chưa có thư mục con · Bấm Chọn để lưu tại đây", 13, muted).apply {
+            setSingleLine(false)
+            setPadding(dp(20), dp(10), dp(20), dp(12))
+        }
+        container.addView(emptyHint, -1, -2)
+
+        val d = AlertDialog.Builder(activity)
+            .setTitle(if (currentDir == root) "Bộ nhớ máy" else currentDir.name)
+            .setView(container)
             .setNeutralButton("Android") { _, _ ->
                 handedOff = true
                 onPickAndroid()
@@ -223,10 +303,122 @@ internal class AppDialogs(
             .setNegativeButton("Hủy", null)
             .setPositiveButton("Chọn") { _, _ ->
                 handedOff = true
-                onSelect(Uri.fromFile(target))
+                onSelect(Uri.fromFile(currentDir))
             }
             .create()
-        ui.showTracked(d, onDismiss = {
+
+        fun isAtRoot(dir: File): Boolean =
+            runCatching { dir.canonicalFile == rootCanonical }.getOrDefault(dir == root)
+
+        fun setBusyState(busyNow: Boolean) {
+            loading = busyNow
+            newFolderBtn.isEnabled = !busyNow
+            newFolderBtn.alpha = if (busyNow) 0.5f else 1f
+            listView.isEnabled = !busyNow
+        }
+
+        fun renderDirectory(dir: File, dirs: List<InputDoc>) {
+            currentDir = dir
+            currentDirs = dirs
+            val atRoot = isAtRoot(dir)
+            d.setTitle(if (atRoot) "Bộ nhớ máy" else dir.name)
+            val rel = runCatching {
+                val rootPath = rootCanonical.path
+                val curPath = dir.canonicalPath
+                if (curPath == rootPath) ""
+                else curPath.removePrefix(rootPath).trimStart('/').replace("/", " / ")
+            }.getOrDefault(dir.name)
+            pathLabel.text = if (rel.isEmpty()) "Bộ nhớ máy" else "Bộ nhớ máy / $rel"
+            items = (if (!atRoot) listOf<InputDoc?>(null) else emptyList()) + dirs
+            emptyHint.visibility = if (dirs.isEmpty()) View.VISIBLE else View.GONE
+            adapter.notifyDataSetChanged()
+            listView.setSelection(0)
+        }
+
+        renderDirectory(initialTarget, initialDirs)
+
+        listView.setOnItemClickListener { _, _, position, _ ->
+            if (loading || !ui.isAlive() || !d.isShowing) return@setOnItemClickListener
+            val entry = items.getOrNull(position)
+            val nextDir = if (entry == null) {
+                if (isAtRoot(currentDir)) return@setOnItemClickListener
+                currentDir.parentFile ?: return@setOnItemClickListener
+            } else {
+                File(currentDir, entry.path)
+            }
+            val gen = navGen.incrementAndGet()
+            setBusyState(true)
+            uiBg.execute {
+                val loaded = runCatching { loadDirs(nextDir) }
+                postUi {
+                    if (!ui.isAlive() || !d.isShowing || gen != navGen.get()) return@postUi
+                    setBusyState(false)
+                    loaded.onSuccess { subdirs ->
+                        renderDirectory(nextDir, subdirs)
+                    }.onFailure { err ->
+                        toast(formatUserError(err, "Không đọc được thư mục"))
+                    }
+                }
+            }
+        }
+
+        newFolderBtn.setOnClickListener {
+            if (loading || !ui.isAlive() || !d.isShowing) return@setOnClickListener
+            val parentDir = currentDir
+            val visibleNames = currentDirs.map { it.path }
+            val edit = field("Tên thư mục")
+            val createForm = form().apply { addView(edit) }
+            val wrap = ScrollView(activity).apply { addView(createForm) }
+            val createDialog = AlertDialog.Builder(activity)
+                .setTitle("Thư mục mới")
+                .setView(wrap)
+                .setNegativeButton("Hủy", null)
+                .setPositiveButton("Tạo", null)
+                .create()
+            var creating = false
+            showTracked(createDialog)
+            val confirmBtn = createDialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            confirmBtn?.setOnClickListener {
+                if (creating || !ui.isAlive()) return@setOnClickListener
+                val validated = runCatching {
+                    LocalFiles.validateFolderName(edit.text.toString(), visibleNames)
+                }.getOrElse { err ->
+                    edit.error = formatUserError(err, "Tên không hợp lệ")
+                    return@setOnClickListener
+                }
+                creating = true
+                confirmBtn.isEnabled = false
+                setBusyState(true)
+                val gen = navGen.incrementAndGet()
+                uiBg.execute {
+                    val created = runCatching { createFolderIn(parentDir, validated) }
+                    postUi {
+                        if (!ui.isAlive()) return@postUi
+                        creating = false
+                        if (gen == navGen.get()) setBusyState(false)
+                        created.onSuccess { (newDir, newDirs) ->
+                            safeDismiss(createDialog)
+                            onFolderCreated(parentDir)
+                            if (d.isShowing && gen == navGen.get()) {
+                                renderDirectory(newDir, newDirs)
+                            }
+                        }.onFailure { err ->
+                            val msg = formatUserError(err, "Không tạo được thư mục")
+                            if (createDialog.isShowing && (err is UserInputException || err is FileAlreadyExistsException)) {
+                                confirmBtn.isEnabled = true
+                                edit.error = msg
+                            } else {
+                                safeDismiss(createDialog)
+                                toast(msg)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        showTracked(d, onDismiss = {
+            navGen.incrementAndGet()
             if (!handedOff) onCancel()
         })
     }

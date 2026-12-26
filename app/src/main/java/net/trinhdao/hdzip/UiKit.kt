@@ -49,6 +49,9 @@ internal class UiKit(val activity: Activity, private val prefs: SharedPreference
 
     private val openDialogs = mutableListOf<Dialog>()
     private var activePopup: PopupMenu? = null
+    private var destroyed = false
+
+    fun isAlive(): Boolean = !destroyed && !activity.isDestroyed && !activity.isFinishing
 
     fun dp(n: Int): Int = (activity.resources.displayMetrics.density * n + .5f).toInt()
     fun toast(t: String) = Toast.makeText(activity, t, Toast.LENGTH_LONG).show()
@@ -165,16 +168,13 @@ internal class UiKit(val activity: Activity, private val prefs: SharedPreference
     }
 
     fun showTracked(d: Dialog, onDismiss: (() -> Unit)? = null) {
-        openDialogs.add(d)
+        if (!isAlive()) return
+        if (d !in openDialogs) openDialogs.add(d)
         d.setOnDismissListener {
             openDialogs.remove(d)
             onDismiss?.invoke()
         }
-        if (!activity.isDestroyed && !activity.isFinishing) {
-            runCatching { d.show() }.onFailure { openDialogs.remove(d) }
-        } else {
-            openDialogs.remove(d)
-        }
+        runCatching { d.show() }.onFailure { openDialogs.remove(d) }
     }
 
     fun showMenu(anchor: View, items: List<Pair<String, () -> Unit>>, isBusy: () -> Boolean) {
@@ -192,9 +192,10 @@ internal class UiKit(val activity: Activity, private val prefs: SharedPreference
     }
 
     fun dismissAll() {
+        destroyed = true
         runCatching { activePopup?.dismiss() }
         activePopup = null
-        val dialogs = openDialogs.toList()
+        val dialogs = openDialogs.toList().asReversed()
         openDialogs.clear()
         for (d in dialogs) safeDismiss(d)
     }

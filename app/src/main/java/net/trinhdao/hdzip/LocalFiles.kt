@@ -10,6 +10,26 @@ import java.util.UUID
 
 /** Only objects reached through the primary shared volume may be edited. */
 class LocalFiles(root: File, private val checkRunning: () -> Unit = {}) {
+    companion object {
+        internal const val ANDROID_FORBIDDEN_NAME_CHARS = "\"*/:<>?\\|"
+
+        internal fun validateFolderName(raw: String, existingNames: Iterable<String> = emptyList()): String {
+            val name = raw.trim()
+            if (name.isEmpty()) throw UserInputException("Hãy nhập tên thư mục")
+            ZipCore.safeName(name)
+            requireUser(name.none { it in ANDROID_FORBIDDEN_NAME_CHARS }) {
+                "Tên không được chứa ký tự \\ / : * ? \" < > |"
+            }
+            requireUser(!name.endsWith('.')) {
+                "Tên thư mục không được kết thúc bằng dấu chấm"
+            }
+            requireUser(existingNames.none { it.equals(name, ignoreCase = true) }) {
+                "Đã có $name. Hãy chọn tên khác."
+            }
+            return name
+        }
+    }
+
     val root = root.canonicalFile
 
     fun checked(file: File, allowRoot: Boolean = false): File {
@@ -30,6 +50,17 @@ class LocalFiles(root: File, private val checkRunning: () -> Unit = {}) {
     fun create(parent: File, name: String, folder: Boolean): File {
         val dest = vacant(parent, name)
         if (folder) Files.createDirectory(dest.toPath()) else Files.createFile(dest.toPath())
+        return dest
+    }
+
+    fun createFolder(parent: File, rawName: String): File {
+        val dir = checked(parent, true)
+        requireUser(dir.isDirectory) { "Thư mục không còn tồn tại" }
+        val existing = dir.list()?.asList().orEmpty()
+        val safe = validateFolderName(rawName, existing)
+        val dest = checked(File(dir, safe))
+        requireUser(!Files.exists(dest.toPath(), LinkOption.NOFOLLOW_LINKS)) { "Đã có $safe. Hãy chọn tên khác." }
+        Files.createDirectory(dest.toPath())
         return dest
     }
 
