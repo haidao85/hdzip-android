@@ -62,24 +62,34 @@ jobs:
           version="$(sed -n "s/.*versionName[[:space:]]*['\"]\([^'\"]*\)['\"].*/\1/p" app/build.gradle | head -n 1)"
           test -n "$version"
           echo "HDZIP_VERSION=$version" >> "$GITHUB_ENV"
-      - name: Prepare signing keystore
-        env:
-          HDZIP_KEYSTORE_BASE64: ${{ secrets.HDZIP_KEYSTORE_BASE64 }}
+      - name: Generate ephemeral trial signing keystore
         run: |
-          test -n "$HDZIP_KEYSTORE_BASE64" || { echo "Missing secret HDZIP_KEYSTORE_BASE64" >&2; exit 1; }
-          ks="$RUNNER_TEMP/hdzip-release.jks"
-          printf '%s' "$HDZIP_KEYSTORE_BASE64" | base64 --decode > "$ks"
+          ks="$RUNNER_TEMP/hdzip-trial.jks"
+          rm -f "$ks"
+          TRIAL_PASS="$(openssl rand -hex 16)"
+          echo "::add-mask::$TRIAL_PASS"
+          keytool -genkeypair \
+            -keystore "$ks" \
+            -storetype PKCS12 \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 1 \
+            -alias hdzip-trial \
+            -dname "CN=HDZip Trial" \
+            -storepass "$TRIAL_PASS" \
+            -keypass "$TRIAL_PASS"
           chmod 600 "$ks"
-          echo "HDZIP_KEYSTORE_PATH=$ks" >> "$GITHUB_ENV"
-      - name: Test and build signed Beta APK
-        env:
-          HDZIP_KEYSTORE_PASSWORD: ${{ secrets.HDZIP_KEYSTORE_PASSWORD }}
-          HDZIP_KEY_ALIAS: ${{ secrets.HDZIP_KEY_ALIAS }}
-          HDZIP_KEY_PASSWORD: ${{ secrets.HDZIP_KEY_PASSWORD }}
+          {
+            echo "HDZIP_KEYSTORE_PATH=$ks"
+            echo "HDZIP_KEYSTORE_PASSWORD=$TRIAL_PASS"
+            echo "HDZIP_KEY_ALIAS=hdzip-trial"
+            echo "HDZIP_KEY_PASSWORD=$TRIAL_PASS"
+          } >> "$GITHUB_ENV"
+      - name: Test and build signed trial Beta APK
         run: ./gradlew --no-daemon testBetaUnitTest assembleBeta
       - name: Verify APK alignment, signature, licenses, and manifest
         run: |
-          apk="$RUNNER_TEMP/HDZip-${HDZIP_VERSION}-arm64.apk"
+          apk="$RUNNER_TEMP/HDZip-${HDZIP_VERSION}-arm64-trial.apk"
           cp app/build/outputs/apk/beta/app-beta.apk "$apk"
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$apk"
@@ -97,10 +107,10 @@ jobs:
           sha256sum "$apk"
       - name: Clean up temporary keystore
         if: always()
-        run: rm -f "$RUNNER_TEMP/hdzip-release.jks" "$RUNNER_TEMP/manifest.txt"
+        run: rm -f "$RUNNER_TEMP/hdzip-trial.jks" "$RUNNER_TEMP/manifest.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: HDZip-${{ env.HDZIP_VERSION }}-arm64
-          path: ${{ runner.temp }}/HDZip-${{ env.HDZIP_VERSION }}-arm64.apk
+          name: HDZip-${{ env.HDZIP_VERSION }}-arm64-trial
+          path: ${{ runner.temp }}/HDZip-${{ env.HDZIP_VERSION }}-arm64-trial.apk
           retention-days: 7
           if-no-files-found: error
