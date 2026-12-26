@@ -89,10 +89,11 @@ data class Options(val format:String="zip", val level:Int=1, val threads:Int=0) 
     val workers get() = if(threads==0) Runtime.getRuntime().availableProcessors().coerceIn(1,4) else threads.coerceIn(1,8)
     companion object {
         val formats=listOf("zip","7z","tar","gz","bz2","xz","tar.gz","tar.bz2","tar.xz")
+        private val stemFormats=formats+listOf("tar.zst","tzst","tgz","tbz2","txz","zst")
         fun store(name:String) = name.substringAfterLast('.',"").lowercase() in
-            setOf("mp4","mkv","mov","webm","mp3","m4a","jpg","jpeg","png","webp","heic","zip","7z","rar","apk","gz","xz","bz2")
+            setOf("mp4","mkv","mov","webm","mp3","m4a","jpg","jpeg","png","webp","heic","zip","7z","rar","apk","gz","xz","bz2","zst")
         fun stem(name:String):String {
-            val suffix=formats.sortedByDescending { it.length }.firstOrNull { name.endsWith(".$it",true) }
+            val suffix=stemFormats.sortedByDescending { it.length }.firstOrNull { name.endsWith(".$it",true) }
             return (if(suffix==null) name.substringBeforeLast('.') else name.dropLast(suffix.length+1)).ifBlank { "HDZip" }
         }
     }
@@ -546,7 +547,7 @@ class ZipCore(private val binary:File, private val stopped:()->Boolean) {
             parsed=parse(BufferedReader(InputStreamReader(stream, Charsets.UTF_8)), fallback, allowEmpty=true)
         })
         requireUser(parsed.isNotEmpty()) { "Tệp nén rỗng hoặc chưa được hỗ trợ" }
-        return if(archive.extension.lowercase() in listOf("gz","bz2","xz") && parsed.size==1)
+        return if(archive.extension.lowercase() in listOf("gz","bz2","xz","zst","tzst") && parsed.size==1)
             listOf(parsed.single().copy(stream=true)) else parsed
     }
 

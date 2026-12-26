@@ -583,4 +583,56 @@ class ZipTest {
         assertEquals("Không có quyền truy cập tệp hoặc thư mục", formatUserError(SecurityException("denied")))
         assertEquals("Không đủ dung lượng trống để hoàn tất", formatUserError(IOException("write failed: ENOSPC")))
     }
+
+    private fun wrapZstdRawFrame(payload:ByteArray):ByteArray {
+        require(payload.size < (1 shl 17))
+        val out=ByteArrayOutputStream()
+        // RFC 8878 Zstandard frame magic (little-endian 0xFD2FB528)
+        out.write(byteArrayOf(0x28, 0xB5.toByte(), 0x2F, 0xFD.toByte()))
+        // Frame_Header_Descriptor: Single_Segment_Flag=1, FCS_Field_Size=2 (4-byte LE FCS)
+        out.write(0xA0)
+        val len=payload.size
+        out.write(len and 0xFF)
+        out.write((len ushr 8) and 0xFF)
+        out.write((len ushr 16) and 0xFF)
+        out.write((len ushr 24) and 0xFF)
+        // Block_Header (3 bytes LE): Last_Block=1, Block_Type=0 (Raw), Block_Size=len
+        val bh=1 or (len shl 3)
+        out.write(bh and 0xFF)
+        out.write((bh ushr 8) and 0xFF)
+        out.write((bh ushr 16) and 0xFF)
+        out.write(payload)
+        return out.toByteArray()
+    }
+
+    @Test fun tarZstTwoLayerExtractionWithReal7zz() {
+        val innerContent="Hello Zstd TAR from HDZip!\n".toByteArray(Charsets.UTF_8)
+        val innerTar=File(tmp.root, "fixture.tar")
+        writeTar(innerTar, listOf(TarSpec("dir/hello.txt", '0', data=innerContent)))
+        val tarBytes=innerTar.readBytes()
+        val zstBytes=wrapZstdRawFrame(tarBytes)
+
+        for(name in listOf("sample.tar.zst", "sample.tzst")) {
+            assertTrue(Storage.isCompressedTarName(name))
+            assertEquals("sample", Options.stem(name))
+            val archive=File(tmp.root, name).apply { writeBytes(zstBytes) }
+            val outerEntries=engine.list(archive, charArrayOf(), tmp.root)
+            assertEquals(1, outerEntries.size)
+            assertFalse(outerEntries[0].folder)
+            assertTrue("Expected stream=true for $name", outerEntries[0].stream)
+
+            val extractedTar=File(tmp.root, "extracted-$name.tar")
+            extractedTar.outputStream().use { out ->
+                engine.read(archive, outerEntries[0], out, charArrayOf(), tmp.root)
+            }
+            assertArrayEquals(tarBytes, extractedTar.readBytes())
+
+            val innerEntries=engine.list(extractedTar, charArrayOf(), tmp.root)
+            val fileEntry=innerEntries.single { !it.folder }
+            assertEquals("dir/hello.txt", fileEntry.path)
+            val out=ByteArrayOutputStream()
+            engine.read(extractedTar, fileEntry, out, charArrayOf(), tmp.root)
+            assertArrayEquals(innerContent, out.toByteArray())
+        }
+    }
 }

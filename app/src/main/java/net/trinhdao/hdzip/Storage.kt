@@ -43,9 +43,84 @@ class Storage(private val context:Context, private val cache:File,
     companion object {
         private const val DIR=Docs.Document.MIME_TYPE_DIR
         private const val SPACE_CHECK_BYTES=4L*1024*1024
-        private const val TAR_CONFIRM_BYTES=64L*1024*1024
-        private const val TAR_CONFIRM_RATIO=100L
+        internal const val TAR_CONFIRM_BYTES=64L*1024*1024
+        internal const val TAR_CONFIRM_RATIO=100L
+        private val COMPRESSED_TAR_SUFFIXES=listOf(
+            ".tar.gz",".tar.bz2",".tar.xz",".tar.zst",".tgz",".tbz2",".txz",".tzst"
+        )
         private val activeTempDirs=ConcurrentHashMap.newKeySet<String>()
+
+        internal fun isCompressedTarName(name:String):Boolean =
+            COMPRESSED_TAR_SUFFIXES.any { name.endsWith(it, ignoreCase=true) }
+
+        internal fun needsTarConfirm(uncompressedBytes:Long?, archiveBytes:Long, confirmTar:Boolean):Boolean =
+            !confirmTar && uncompressedBytes!=null && uncompressedBytes>TAR_CONFIRM_BYTES &&
+                archiveBytes>0L && uncompressedBytes>archiveBytes*TAR_CONFIRM_RATIO
+
+        internal fun resolveMime(name:String, lookup:(String)->String?):String {
+            val dot=name.lastIndexOf('.')
+            if(dot<=0 || dot>=name.length-1) return "application/octet-stream"
+            val ext=name.substring(dot+1).lowercase(Locale.ROOT)
+            return lookup(ext)?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+        }
+
+        internal fun uniqueName(existingLowerNames:Set<String>, base:String, suffix:String):String {
+            var n=1
+            var name=base+suffix
+            while(name.lowercase(Locale.ROOT) in existingLowerNames) name="$base (${n++})$suffix"
+            return ZipCore.safeName(name)
+        }
+
+        internal fun hasNameConflict(existingEntries:Iterable<Pair<String,Boolean>>, targetName:String):Boolean =
+            existingEntries.any { (name, isDir) -> !isDir && name.equals(targetName, ignoreCase=true) }
+
+        internal fun normalizeExtractDirKey(parts:List<String>):String =
+            parts.joinToString("/") { it.lowercase(Locale.ROOT) }
+
+        internal fun isSameOverwriteTarget(
+            srcUri:String, srcFile:File?, srcAuthority:String?, srcDocId:String?,
+            targetUri:String, targetFile:File?, targetAuthority:String?, targetDocId:String?
+        ):Boolean =
+            srcUri==targetUri ||
+                (targetFile!=null && srcFile!=null && runCatching { srcFile.canonicalFile==targetFile.canonicalFile }.getOrDefault(false)) ||
+                (targetDocId!=null && srcDocId!=null && srcAuthority!=null && targetAuthority!=null &&
+                    srcAuthority.equals(targetAuthority, ignoreCase=true) && srcDocId==targetDocId)
+
+        internal fun moveAtomic(
+            src:Path,
+            dst:Path,
+            replace:Boolean,
+            link:(Path,Path)->Unit = { d, s -> Files.createLink(d,s) }
+        ) {
+            if(!replace) {
+                if(Files.exists(dst,LinkOption.NOFOLLOW_LINKS)) throw FileAlreadyExistsException(dst.toString())
+                var linked=false
+                try {
+                    link(dst,src)
+                    linked=true
+                } catch(e:FileAlreadyExistsException) {
+                    throw e
+                } catch(_:UnsupportedOperationException) {
+                    // Filesystem without hardlink support (e.g., FAT/FUSE).
+                } catch(_:SecurityException) {
+                    // Hardlink disallowed by Android security policy / SELinux.
+                } catch(_:IOException) {
+                    // Fall back when link() is disallowed by FUSE/SELinux.
+                }
+                if(linked) {
+                    Files.delete(src)
+                    return
+                }
+                if(Files.exists(dst,LinkOption.NOFOLLOW_LINKS)) throw FileAlreadyExistsException(dst.toString())
+                Files.move(src,dst)
+                return
+            }
+            try {
+                Files.move(src,dst,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
+            } catch(_:AtomicMoveNotSupportedException) {
+                Files.move(src,dst,StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
 
         internal fun registerTempDir(dir:File):File {
             activeTempDirs.add(dir.name)
@@ -146,15 +221,6 @@ class Storage(private val context:Context, private val cache:File,
             "Thiếu bộ nhớ trong cho dữ liệu tạm. Hãy giải phóng dung lượng rồi thử lại."
         }
     }
-    private fun moveAtomic(src:Path,dst:Path,replace:Boolean) {
-        try {
-            if(replace) Files.move(src,dst,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
-            else Files.move(src,dst,StandardCopyOption.ATOMIC_MOVE)
-        } catch(_:AtomicMoveNotSupportedException) {
-            if(!replace) requireUser(!Files.exists(dst,LinkOption.NOFOLLOW_LINKS)) { "Đã có tệp cùng tên" }
-            Files.move(src,dst,StandardCopyOption.REPLACE_EXISTING)
-        }
-    }
     private fun temp():File {
         while(true) {
             val name="hdzip-"+java.util.UUID.randomUUID().toString()
@@ -172,12 +238,8 @@ class Storage(private val context:Context, private val cache:File,
             }
         }
     }
-    private fun mimeForName(name:String):String {
-        val dot=name.lastIndexOf('.')
-        if(dot<=0 || dot>=name.length-1) return "application/octet-stream"
-        val ext=name.substring(dot+1).lowercase(Locale.ROOT)
-        return android.webkit.MimeTypeMap.getSingleton()
-            .getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+    private fun mimeForName(name:String):String = resolveMime(name) {
+        android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(it)
     }
     private fun input(uri:Uri)=if(uri.scheme=="file") file(uri).inputStream()
         else resolver.openInputStream(uri) ?: throw UserFacingException("Không đọc được tệp nguồn")
@@ -336,7 +398,9 @@ class Storage(private val context:Context, private val cache:File,
 
     fun conflict(tree:Uri,name:String):Uri? {
         var found:Uri?=null
-        children(folderUri(context,tree)) { n,u,d,_,_ -> if(!d && n.equals(name,ignoreCase=true)) found=u }
+        children(folderUri(context,tree)) { n,u,d,_,_ ->
+            if(hasNameConflict(listOf(n to d), name)) found=u
+        }
         return found
     }
     // Commit a replacement only after the independently named new file is complete.
@@ -377,15 +441,9 @@ class Storage(private val context:Context, private val cache:File,
             return result.copy(label=result.label+" · Còn bản sao $save")
         return result
     }
-    private fun uniqueName(existingLowerNames:Set<String>,base:String,suffix:String):String {
-        var n=1
-        var name=base+suffix
-        while(name.lowercase() in existingLowerNames) name="$base (${n++})$suffix"
-        return ZipCore.safeName(name)
-    }
     private fun unique(parent:Uri,base:String,suffix:String):String {
         val names=hashSetOf<String>()
-        children(parent) { n,_,_,_,_->names.add(n.lowercase()) }
+        children(parent) { n,_,_,_,_->names.add(n.lowercase(Locale.ROOT)) }
         return uniqueName(names,base,suffix)
     }
     private fun publish(parent:Uri,mime:String,name:String,members:List<InputDoc> = emptyList(),write:(Uri)->Unit):Saved {
@@ -446,9 +504,16 @@ class Storage(private val context:Context, private val cache:File,
                 engine.check()
                 val srcFile=readable(doc)
                 val srcDocId=if(doc.uri.scheme!="file") runCatching { Docs.getDocumentId(doc.uri) }.getOrNull() else null
-                doc.uri==overwrite ||
-                    (targetFile!=null && srcFile!=null && srcFile==targetFile) ||
-                    (targetDocId!=null && srcDocId!=null && doc.uri.authority.equals(overwrite.authority,ignoreCase=true) && srcDocId==targetDocId)
+                isSameOverwriteTarget(
+                    srcUri=doc.uri.toString(),
+                    srcFile=srcFile,
+                    srcAuthority=doc.uri.authority,
+                    srcDocId=srcDocId,
+                    targetUri=overwrite.toString(),
+                    targetFile=targetFile,
+                    targetAuthority=overwrite.authority,
+                    targetDocId=targetDocId
+                )
             }) { "Hãy chọn tên khác để giữ nguyên tệp nguồn" }
         }
         val single=docs.singleOrNull()?.takeUnless { it.folder }
@@ -457,7 +522,7 @@ class Storage(private val context:Context, private val cache:File,
         val total=if(docs.any { it.bytes==null }) null else docs.fold(0L) { s,d -> Math.addExact(s,d.bytes!!) }
         val parent=folderUri(context,tree)
         val existingNames=hashSetOf<String>()
-        children(parent) { n,_,_,_,_ -> existingNames.add(n.lowercase()) }
+        children(parent) { n,_,_,_,_ -> existingNames.add(n.lowercase(Locale.ROOT)) }
         val name=uniqueName(existingNames,ZipCore.safeName(base),".${opt.format}")
         val dir=temp()
         try {
@@ -523,7 +588,7 @@ class Storage(private val context:Context, private val cache:File,
             var archiveStamp=original ?: if(archive.parentFile?.parentFile!=dir) SourceStamp.capture(archive) else null
             stage("Đọc danh sách")
             var entries=engine.list(archive,pass,dir)
-            if(listOf(".tar.gz",".tar.bz2",".tar.xz",".tgz",".tbz2",".txz").any { doc.path.endsWith(it,true) }) {
+            if(isCompressedTarName(doc.path)) {
                 requireUser(entries.size==1 && !entries[0].folder) {
                     "Tệp TAR nén không hợp lệ hoặc có nhiều hơn một luồng dữ liệu"
                 }
@@ -533,10 +598,9 @@ class Storage(private val context:Context, private val cache:File,
                 if(inner.size!=null && inner.size>safeFree) {
                     throw UserFacingException("Thiếu bộ nhớ trong để mở lớp TAR. Hãy giải phóng dung lượng rồi thử lại.")
                 }
-                if(!confirmTar && inner.size!=null && inner.size>TAR_CONFIRM_BYTES && archiveBytes>0 &&
-                    inner.size>archiveBytes*TAR_CONFIRM_RATIO) {
+                if(needsTarConfirm(inner.size, archiveBytes, confirmTar)) {
                     throw TarConfirmRequiredException(
-                        "Lớp TAR có tỷ lệ nén rất cao (~${inner.size/archiveBytes}x). Chỉ tiếp tục mở nếu bạn tin cậy nguồn tệp."
+                        "Lớp TAR có tỷ lệ nén rất cao (~${inner.size!!/archiveBytes}x). Chỉ tiếp tục mở nếu bạn tin cậy nguồn tệp."
                     )
                 }
                 val tar=File(dir,"inside.tar")
@@ -554,8 +618,7 @@ class Storage(private val context:Context, private val cache:File,
                         maxBytes=safeFree,
                         onChunk={ written ->
                             space(cache)
-                            if(!confirmTar && written>TAR_CONFIRM_BYTES && archiveBytes>0 &&
-                                written>archiveBytes*TAR_CONFIRM_RATIO) {
+                            if(needsTarConfirm(written, archiveBytes, confirmTar)) {
                                 throw TarConfirmRequiredException(
                                     "Lớp TAR giải nén vượt 64 MB với tỷ lệ nén bất thường (>100x). Chỉ tiếp tục nếu bạn tin cậy nguồn tệp."
                                 )
@@ -650,9 +713,11 @@ class Storage(private val context:Context, private val cache:File,
                     if(relative.isEmpty() && entry.folder) continue
                     val parts=relative.split('/')
                     var at=root
-                    var key=""
-                    for(part in if(entry.folder) parts else parts.dropLast(1)) {
-                        key+="/${part.lowercase()}"
+                    val dirParts=if(entry.folder) parts else parts.dropLast(1)
+                    val walked=ArrayList<String>(dirParts.size)
+                    for(part in dirParts) {
+                        walked.add(part)
+                        val key=normalizeExtractDirKey(walked)
                         at=dirs.getOrPut(key) { newFile(at,DIR,part) }
                     }
                     if(entry.folder) continue
